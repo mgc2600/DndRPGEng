@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/*"]
+
+# Faster iteration: your code lightly optimized, dependencies (Bevy) fully optimized
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
