@@ -1,6 +1,8 @@
 use bevy::prelude::*;
 
 mod camera;
+mod client;
+mod hud;
 mod layers;
 mod menu;
 mod session;
@@ -24,6 +26,8 @@ fn main() {
             session::SessionPlugin,
             world::WorldPlugin,
             camera::CameraPlugin,
+            client::ClientPlugin,
+            hud::HudPlugin,
         ))
         .add_systems(Startup, |mut commands: Commands| {
             commands.spawn(Camera2d);

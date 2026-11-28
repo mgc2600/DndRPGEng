@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use dnd_net::{PlayerId, Role};
 
-use crate::states::AppState;
+use crate::states::{AppState, SessionEntity};
 
 #[derive(Resource, Clone, Copy)]
 pub struct SessionConfig {
@@ -15,12 +15,12 @@ pub struct MenuPlugin;
 
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(OnEnter(AppState::MainMenu), spawn_menu)
+        app.add_systems(OnEnter(AppState::MainMenu), (spawn_menu, despawn_session))
             .add_systems(OnExit(AppState::MainMenu), despawn_overlay)
             .add_systems(OnEnter(AppState::Paused), spawn_pause)
             .add_systems(OnExit(AppState::Paused), despawn_overlay)
             .add_systems(Update, menu_input.run_if(in_state(AppState::MainMenu)))
-            .add_systems(Update, toggle_pause);
+            .add_systems(Update, (toggle_pause, exit_to_menu));
     }
 }
 
@@ -44,10 +44,17 @@ fn spawn_menu(mut commands: Commands) {
 }
 
 fn spawn_pause(mut commands: Commands) {
-    commands.spawn(label("PAUSED\n\nEsc to resume"));
+    commands.spawn(label("PAUSED\n\n[Esc] Resume\n[X] Exit to main menu"));
 }
 
 fn despawn_overlay(mut commands: Commands, q: Query<Entity, With<Overlay>>) {
+    for e in &q {
+        commands.entity(e).despawn();
+    }
+}
+
+/// Remove everything the last session spawned.
+fn despawn_session(mut commands: Commands, q: Query<Entity, With<SessionEntity>>) {
     for e in &q {
         commands.entity(e).despawn();
     }
@@ -82,5 +89,17 @@ fn toggle_pause(
             AppState::Paused => next.set(AppState::InGame),
             AppState::MainMenu => {}
         }
+    }
+}
+
+fn exit_to_menu(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<AppState>>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if keys.just_pressed(KeyCode::KeyX)
+        && matches!(state.get(), AppState::InGame | AppState::Paused)
+    {
+        next.set(AppState::MainMenu);
     }
 }

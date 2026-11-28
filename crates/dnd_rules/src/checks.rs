@@ -61,12 +61,35 @@ pub fn skill_check(
     resolve_skill_check(profile, skill, dc, mode, rolls)
 }
 
+/// Roll a skill check without comparing it to anything. Used when one roll is
+/// compared against several DCs (a Perception scan).
+pub fn roll_skill(
+    profile: &CheckProfile,
+    skill: Skill,
+    mode: RollMode,
+    rng: &mut Rng,
+) -> RollSummary {
+    let rolls = (rng.roll(20), rng.roll(20));
+    resolve_skill_check(profile, skill, 0, mode, rolls).roll
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::skills::{Abilities, Proficiency};
 
-    fn hero() -> CheckProfile {
+    #[test]
+    fn roll_skill_adds_the_modifier() {
+        let h = hero(); // Perception +4
+        let mut rng = Rng::new(5);
+        for _ in 0..100 {
+            let r = roll_skill(&h, Skill::Perception, RollMode::Normal, &mut rng);
+            assert_eq!(r.modifier, 4);
+            assert_eq!(r.total, r.natural as i32 + 4);
+        }
+    }
+	
+	fn hero() -> CheckProfile {
         CheckProfile {
             abilities: Abilities {
                 strength: 12,

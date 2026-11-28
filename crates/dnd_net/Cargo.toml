@@ -4,3 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+dnd_world = { version = "0.1.0", path = "../dnd_world" }

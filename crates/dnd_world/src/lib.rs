@@ -1,8 +1,10 @@
-//! World data, collision and pathfinding. No Bevy dependency, so the server
-//! can use it directly and it can be unit tested.
+//! World data, collision, line of sight and pathfinding. No Bevy dependency,
+//! so the server can use it directly and it can be unit tested.
+
+pub mod obstacles;
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// One tile = 5 feet, matching D&D's grid.
 pub const TILE_SIZE: f32 = 32.0;
@@ -40,8 +42,6 @@ impl TileKind {
         matches!(self, TileKind::Water | TileKind::Wall)
     }
 
-    // Used by the vision sub-phase.
-    #[allow(dead_code)]
     pub fn blocks_sight(self) -> bool {
         matches!(self, TileKind::Wall)
     }
@@ -51,6 +51,8 @@ pub struct TileMap {
     pub width: usize,
     pub height: usize,
     pub tiles: Vec<TileKind>,
+    /// Tiles blocked by obstacles (an uncleared barrier), on top of the terrain.
+    pub extra_blocked: HashSet<(i32, i32)>,
 }
 
 impl TileMap {
@@ -64,6 +66,8 @@ impl TileMap {
                     TileKind::Wall
                 } else if (14..20).contains(&x) && (18..23).contains(&y) {
                     TileKind::Water
+                } else if x == 32 && y != 15 {
+                    TileKind::Wall // a long wall with a single gap on the path row
                 } else if y == 15 {
                     TileKind::Path
                 } else {
@@ -71,7 +75,7 @@ impl TileMap {
                 };
             }
         }
-        Self { width, height, tiles }
+        Self { width, height, tiles, extra_blocked: HashSet::new() }
     }
 
     // ---- coordinates -------------------------------------------------
@@ -122,7 +126,13 @@ impl TileMap {
 
     /// Off-map counts as blocked.
     pub fn blocked_at(&self, col: i32, row: i32) -> bool {
-        self.tile_at(col, row).map_or(true, |k| k.blocks_movement())
+        self.extra_blocked.contains(&(col, row))
+            || self.tile_at(col, row).map_or(true, |k| k.blocks_movement())
+    }
+
+    /// Off-map counts as opaque.
+    pub fn blocks_sight_at(&self, col: i32, row: i32) -> bool {
+        self.tile_at(col, row).map_or(true, |k| k.blocks_sight())
     }
 
     /// Does a square of half-size `half` centered at (cx, cy) overlap a blocking tile?
@@ -130,6 +140,27 @@ impl TileMap {
         let (c0, c1) = (self.col(cx - half + EPS), self.col(cx + half - EPS));
         let (r0, r1) = (self.row(cy - half + EPS), self.row(cy + half - EPS));
         (r0..=r1).any(|r| (c0..=c1).any(|c| self.blocked_at(c, r)))
+    }
+
+    /// Can `a` see `b`? Walks the straight line between them; opaque tiles in
+    /// between block it. The tiles at either end never block, so you can look
+    /// at a wall you are standing next to.
+    pub fn line_of_sight(&self, a: (f32, f32), b: (f32, f32)) -> bool {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let dist = (dx * dx + dy * dy).sqrt();
+        let (start, end) = (self.world_to_tile(a.0, a.1), self.world_to_tile(b.0, b.1));
+        let steps = (dist / (TILE_SIZE / 4.0)).ceil().max(1.0) as i32;
+        for i in 1..steps {
+            let t = i as f32 / steps as f32;
+            let tile = self.world_to_tile(a.0 + dx * t, a.1 + dy * t);
+            if tile == start || tile == end {
+                continue;
+            }
+            if self.blocks_sight_at(tile.0, tile.1) {
+                return false;
+            }
+        }
+        true
     }
 
     // ---- collision ---------------------------------------------------
@@ -191,8 +222,8 @@ impl TileMap {
 
     /// A* over tiles, 8 directions, no cutting corners.
     ///
-    /// `avoid(col, row)` marks extra tiles to route around. The server will
-    /// pass what each player knows about (for example, detected traps).
+    /// `avoid(col, row)` marks extra tiles to route around. The server passes
+    /// what each player knows about (for example, detected traps).
     ///
     /// Returns tile-center waypoints. The first is the center of the start
     /// tile (the actor snaps to it), the last is the center of the goal tile.
@@ -339,5 +370,38 @@ mod tests {
         for (x, y) in path {
             assert_ne!(map.world_to_tile(x, y), (24, 16));
         }
+    }
+
+    #[test]
+    fn walls_block_sight_but_the_gap_does_not() {
+        let map = TileMap::demo();
+        assert!(!map.line_of_sight(map.tile_center(30, 10), map.tile_center(34, 10)));
+        assert!(map.line_of_sight(map.tile_center(30, 15), map.tile_center(34, 15)));
+    }
+
+    #[test]
+    fn water_does_not_block_sight() {
+        let map = TileMap::demo();
+        assert!(map.line_of_sight(map.tile_center(12, 20), map.tile_center(22, 20)));
+    }
+
+    #[test]
+    fn barrier_blocks_movement() {
+        let mut map = TileMap::demo();
+        let start = map.tile_center(30, 15);
+        let (x, _) = map.move_with_collision(start, (100.0, 0.0), HALF);
+        assert!(x > 256.0, "walks through the gap: x = {x}");
+        map.extra_blocked.insert((32, 15));
+        let (x, _) = map.move_with_collision(start, (100.0, 0.0), HALF);
+        assert!(x < 256.0, "stopped by the barrier: x = {x}");
+    }
+
+    #[test]
+    fn barrier_blocks_the_only_gap() {
+        let mut map = TileMap::demo();
+        let (from, to) = (map.tile_center(30, 15), map.tile_center(34, 15));
+        assert!(map.find_path(from, to, |_, _| false).is_some());
+        map.extra_blocked.insert((32, 15));
+        assert!(map.find_path(from, to, |_, _| false).is_none());
     }
 }

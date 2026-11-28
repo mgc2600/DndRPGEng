@@ -1,0 +1,419 @@
+use std::collections::{HashMap, VecDeque};
+use std::f32::consts::FRAC_PI_4;
+
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use dnd_net::{GameCommand, GameEvent, Role};
+use dnd_rules::cooldown::DEFAULT_CHECK_COOLDOWN_SECS;
+use dnd_world::obstacles::{dist_tiles, ObstacleId, ObstacleKind};
+use dnd_world::TileMap;
+
+use crate::layers;
+use crate::menu::SessionConfig;
+use crate::session::{
+    clear_events, controlled_entity, position_of, Actor, CommandQueue, EventQueue, GameSet,
+    ATTEMPT_RANGE_TILES,
+};
+use crate::states::{AppState, SessionEntity};
+use crate::world::WorldMap;
+
+/// After the first F, how long the game waits for the second F or a click.
+const TARGETING_SECS: f32 = 5.0;
+const MAX_LOG_LINES: usize = 8;
+/// How much the DM's cooldown keys change it per press.
+const COOLDOWN_STEP_SECS: f32 = 5.0;
+
+const APPROACH_KEYS: [KeyCode; 9] = [
+    KeyCode::Digit1,
+    KeyCode::Digit2,
+    KeyCode::Digit3,
+    KeyCode::Digit4,
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+    KeyCode::Digit8,
+    KeyCode::Digit9,
+];
+
+/// Where the player is in a two-step action.
+#[derive(Resource, Default, Clone, Copy)]
+pub enum Targeting {
+    #[default]
+    Idle,
+    /// F was pressed once: F again scans around you, a click scans around that spot.
+    Perception { started: f32 },
+}
+
+#[derive(Resource, Default)]
+pub struct MessageLog(pub VecDeque<String>);
+
+pub fn push_log(log: &mut MessageLog, text: impl Into<String>) {
+    log.0.push_back(text.into());
+    while log.0.len() > MAX_LOG_LINES {
+        log.0.pop_front();
+    }
+}
+
+/// What this screen knows about skill check timing.
+#[derive(Resource)]
+pub struct CheckStatus {
+    /// Seconds until this player's next skill check. Display only; the server decides.
+    pub remaining: f32,
+    /// The cooldown length the DM has set.
+    pub cooldown_setting: f32,
+}
+
+impl Default for CheckStatus {
+    fn default() -> Self {
+        Self { remaining: 0.0, cooldown_setting: DEFAULT_CHECK_COOLDOWN_SECS }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MarkLevel {
+    /// Something is here (an X).
+    Sensed,
+    /// We know what it is.
+    Revealed,
+}
+
+/// What this player's screen shows for one obstacle.
+pub struct MarkView {
+    pub level: MarkLevel,
+    pub name: String,
+    pub tile: (i32, i32),
+    pub approaches: Vec<String>,
+    pub entities: Vec<Entity>,
+}
+
+#[derive(Resource, Default)]
+pub struct Marks(pub HashMap<ObstacleId, MarkView>);
+
+pub struct ClientPlugin;
+
+impl Plugin for ClientPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Targeting>()
+            .init_resource::<MessageLog>()
+            .init_resource::<Marks>()
+            .init_resource::<CheckStatus>()
+            .add_systems(OnEnter(AppState::MainMenu), reset_client)
+            .add_systems(
+                Update,
+                (gather_input, gather_actions).chain().in_set(GameSet::Input),
+            )
+            .add_systems(
+                Update,
+                (
+                    apply_moved,
+                    apply_log,
+                    apply_marks,
+                    apply_cooldowns,
+                    tick_status,
+                    clear_events,
+                )
+                    .chain()
+                    .in_set(GameSet::Apply),
+            );
+    }
+}
+
+fn reset_client(mut commands: Commands) {
+    commands.insert_resource(Targeting::default());
+    commands.insert_resource(MessageLog::default());
+    commands.insert_resource(Marks::default());
+    commands.insert_resource(CheckStatus::default());
+}
+
+/// The (obstacle, approach index, label) options the player can pick with the
+/// number keys: every known obstacle within reach.
+pub fn nearby_options(
+    marks: &Marks,
+    map: &TileMap,
+    pos: (f32, f32),
+) -> Vec<(ObstacleId, usize, String)> {
+    let mut near: Vec<(&ObstacleId, &MarkView)> = marks
+        .0
+        .iter()
+        .filter(|(_, m)| {
+            m.level == MarkLevel::Revealed
+                && dist_tiles(pos, map.tile_center(m.tile.0, m.tile.1)) <= ATTEMPT_RANGE_TILES
+        })
+        .collect();
+    near.sort_by_key(|(id, _)| **id);
+    near.into_iter()
+        .flat_map(|(id, m)| {
+            m.approaches
+                .iter()
+                .enumerate()
+                .map(move |(i, label)| (*id, i, format!("{}: {}", m.name, label)))
+        })
+        .take(9)
+        .collect()
+}
+
+/// WASD becomes a Move request. Moving cancels a pending Perception target.
+/// Movement is never limited by the skill check cooldown.
+fn gather_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    cfg: Res<SessionConfig>,
+    mut targeting: ResMut<Targeting>,
+    mut queue: ResMut<CommandQueue>,
+) {
+    let mut dir = Vec2::ZERO;
+    if keys.pressed(KeyCode::KeyW) { dir.y += 1.0; }
+    if keys.pressed(KeyCode::KeyS) { dir.y -= 1.0; }
+    if keys.pressed(KeyCode::KeyA) { dir.x -= 1.0; }
+    if keys.pressed(KeyCode::KeyD) { dir.x += 1.0; }
+    if dir != Vec2::ZERO {
+        let d = dir.normalize();
+        queue.0.push((
+            cfg.role,
+            GameCommand::Move { entity: controlled_entity(cfg.role), dir: (d.x, d.y) },
+        ));
+        *targeting = Targeting::Idle;
+    }
+}
+
+fn on_cooldown(log: &mut MessageLog, remaining: f32) {
+    push_log(log, format!("Skill checks are on cooldown ({:.0}s left).", remaining.ceil()));
+}
+
+/// F, C, the number keys, the DM's cooldown keys, and mouse clicks.
+#[allow(clippy::too_many_arguments)]
+fn gather_actions(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    time: Res<Time>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    camera: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
+    actors: Query<(&Actor, &Transform)>,
+    map: Res<WorldMap>,
+    marks: Res<Marks>,
+    cfg: Res<SessionConfig>,
+    status: Res<CheckStatus>,
+    mut targeting: ResMut<Targeting>,
+    mut queue: ResMut<CommandQueue>,
+    mut log: ResMut<MessageLog>,
+) {
+    let me = controlled_entity(cfg.role);
+    let is_player = matches!(cfg.role, Role::Player(_));
+    let now = time.elapsed_secs();
+    let can_check = status.remaining <= 0.0;
+
+    if let Targeting::Perception { started } = *targeting {
+        if now - started > TARGETING_SECS {
+            *targeting = Targeting::Idle;
+        }
+    }
+
+    if is_player {
+        if keys.just_pressed(KeyCode::KeyF) {
+            if !can_check {
+                on_cooldown(&mut log, status.remaining);
+            } else if matches!(*targeting, Targeting::Perception { .. }) {
+                // Second F: scan around yourself.
+                queue.0.push((cfg.role, GameCommand::Perceive { entity: me, at: None }));
+                *targeting = Targeting::Idle;
+            } else {
+                *targeting = Targeting::Perception { started: now };
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyC) {
+            if can_check {
+                queue.0.push((cfg.role, GameCommand::Stealth { entity: me }));
+                *targeting = Targeting::Idle;
+            } else {
+                on_cooldown(&mut log, status.remaining);
+            }
+        }
+        if let Some(pos) = position_of(&actors, me) {
+            let options = nearby_options(&marks, &map.0, pos);
+            for (i, key) in APPROACH_KEYS.iter().enumerate() {
+                if !keys.just_pressed(*key) {
+                    continue;
+                }
+                let Some((obstacle, approach, _)) = options.get(i) else { continue };
+                if can_check {
+                    queue.0.push((
+                        cfg.role,
+                        GameCommand::Attempt { entity: me, obstacle: *obstacle, approach: *approach },
+                    ));
+                } else {
+                    on_cooldown(&mut log, status.remaining);
+                }
+            }
+        }
+    } else {
+        // DM: change how long players wait between skill checks.
+        if keys.just_pressed(KeyCode::Minus) {
+            let seconds = (status.cooldown_setting - COOLDOWN_STEP_SECS).max(0.0);
+            queue.0.push((cfg.role, GameCommand::SetCheckCooldown { seconds }));
+        }
+        if keys.just_pressed(KeyCode::Equal) {
+            let seconds = status.cooldown_setting + COOLDOWN_STEP_SECS;
+            queue.0.push((cfg.role, GameCommand::SetCheckCooldown { seconds }));
+        }
+    }
+
+    if mouse.just_pressed(MouseButton::Left) {
+        let (Ok(window), Ok((camera, cam_tf))) = (window.single(), camera.single()) else {
+            return;
+        };
+        let Some(cursor) = window.cursor_position() else { return };
+        let Ok(world) = camera.viewport_to_world_2d(cam_tf, cursor) else { return };
+        let point = (world.x, world.y);
+
+        if is_player && matches!(*targeting, Targeting::Perception { .. }) {
+            queue.0.push((cfg.role, GameCommand::Perceive { entity: me, at: Some(point) }));
+            *targeting = Targeting::Idle;
+        } else {
+            queue.0.push((cfg.role, GameCommand::MoveTo { entity: me, target: point }));
+        }
+    }
+}
+
+fn apply_moved(events: Res<EventQueue>, mut actors: Query<(&Actor, &mut Transform)>) {
+    for ev in &events.0 {
+        if let GameEvent::Moved { entity, pos } = ev {
+            if let Some((_, mut tf)) = actors.iter_mut().find(|(a, _)| a.0 == *entity) {
+                tf.translation.x = pos.0;
+                tf.translation.y = pos.1;
+            }
+        }
+    }
+}
+
+fn apply_log(events: Res<EventQueue>, cfg: Res<SessionConfig>, mut log: ResMut<MessageLog>) {
+    for ev in &events.0 {
+        if let GameEvent::Log { audience, text } = ev {
+            if audience.includes(cfg.role) {
+                push_log(&mut log, text.clone());
+            }
+        }
+    }
+}
+
+fn apply_cooldowns(
+    events: Res<EventQueue>,
+    cfg: Res<SessionConfig>,
+    mut status: ResMut<CheckStatus>,
+) {
+    for ev in &events.0 {
+        match ev {
+            GameEvent::CheckCooldownStarted { audience, seconds } if audience.includes(cfg.role) => {
+                status.remaining = *seconds;
+            }
+            GameEvent::CheckCooldownSetting { seconds } => {
+                status.cooldown_setting = *seconds;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Counts down while playing (not while paused), like the server's clock.
+fn tick_status(time: Res<Time>, mut status: ResMut<CheckStatus>) {
+    if status.remaining > 0.0 {
+        status.remaining = (status.remaining - time.delta_secs()).max(0.0);
+    }
+}
+
+fn spawn_shape(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ColorMaterial>,
+    center: (f32, f32),
+    size: (f32, f32),
+    angle: f32,
+    color: Color,
+) -> Entity {
+    commands
+        .spawn((
+            SessionEntity,
+            Mesh2d(meshes.add(Rectangle::new(size.0, size.1))),
+            MeshMaterial2d(materials.add(color)),
+            Transform::from_xyz(center.0, center.1, layers::DECOR)
+                .with_rotation(Quat::from_rotation_z(angle)),
+        ))
+        .id()
+}
+
+fn despawn_mark(commands: &mut Commands, mark: MarkView) {
+    for e in mark.entities {
+        commands.entity(e).despawn();
+    }
+}
+
+fn apply_marks(
+    events: Res<EventQueue>,
+    cfg: Res<SessionConfig>,
+    world: Res<WorldMap>,
+    mut marks: ResMut<Marks>,
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    for ev in &events.0 {
+        match ev {
+            GameEvent::Sensed { audience, obstacle, tile } if audience.includes(cfg.role) => {
+                if marks.0.contains_key(obstacle) {
+                    continue; // never downgrade what we already know
+                }
+                let c = world.0.tile_center(tile.0, tile.1);
+                let yellow = Color::srgb(0.95, 0.85, 0.20);
+                let entities = vec![
+                    spawn_shape(&mut commands, &mut meshes, &mut materials, c, (22.0, 4.0), FRAC_PI_4, yellow),
+                    spawn_shape(&mut commands, &mut meshes, &mut materials, c, (22.0, 4.0), -FRAC_PI_4, yellow),
+                ];
+                marks.0.insert(
+                    *obstacle,
+                    MarkView {
+                        level: MarkLevel::Sensed,
+                        name: String::new(),
+                        tile: *tile,
+                        approaches: Vec::new(),
+                        entities,
+                    },
+                );
+            }
+            GameEvent::Revealed { audience, obstacle, kind, tile, name, approaches }
+                if audience.includes(cfg.role) =>
+            {
+                // Also used to redraw an obstacle that moved: replace the old mark.
+                if let Some(old) = marks.0.remove(obstacle) {
+                    despawn_mark(&mut commands, old);
+                }
+                let c = world.0.tile_center(tile.0, tile.1);
+                let entities = match kind {
+                    // Orange diamond
+                    ObstacleKind::Trap => vec![spawn_shape(
+                        &mut commands, &mut meshes, &mut materials, c, (18.0, 18.0), FRAC_PI_4,
+                        Color::srgb(0.90, 0.35, 0.10),
+                    )],
+                    // Brown block
+                    ObstacleKind::Barrier => vec![spawn_shape(
+                        &mut commands, &mut meshes, &mut materials, c, (28.0, 28.0), 0.0,
+                        Color::srgb(0.50, 0.33, 0.18),
+                    )],
+                };
+                marks.0.insert(
+                    *obstacle,
+                    MarkView {
+                        level: MarkLevel::Revealed,
+                        name: name.clone(),
+                        tile: *tile,
+                        approaches: approaches.clone(),
+                        entities,
+                    },
+                );
+            }
+            GameEvent::Resolved { obstacle } => {
+                if let Some(old) = marks.0.remove(obstacle) {
+                    despawn_mark(&mut commands, old);
+                }
+            }
+            _ => {}
+        }
+    }
+}

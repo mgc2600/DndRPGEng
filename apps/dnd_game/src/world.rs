@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use dnd_world::{TileKind, TileMap, TILE_SIZE};
 
 use crate::layers;
-use crate::states::AppState;
+use crate::states::{AppState, SessionEntity};
 
 /// Bevy wrapper so the map can be a resource.
 #[derive(Resource)]
@@ -23,14 +23,21 @@ pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(WorldMap(TileMap::demo())).add_systems(
-            OnTransition {
-                exited: AppState::MainMenu,
-                entered: AppState::InGame,
-            },
-            spawn_map,
-        );
+        app.insert_resource(WorldMap(TileMap::demo()))
+            // A fresh map for every session (barriers modify it).
+            .add_systems(OnEnter(AppState::MainMenu), reset_world)
+            .add_systems(
+                OnTransition {
+                    exited: AppState::MainMenu,
+                    entered: AppState::InGame,
+                },
+                spawn_map,
+            );
     }
+}
+
+fn reset_world(mut world: ResMut<WorldMap>) {
+    world.0 = TileMap::demo();
 }
 
 fn spawn_map(
@@ -52,6 +59,7 @@ fn spawn_map(
             let kind = map.tiles[y * map.width + x];
             let (px, py) = map.tile_to_world(x, y);
             commands.spawn((
+                SessionEntity,
                 Mesh2d(mesh.clone()),
                 MeshMaterial2d(handles[&kind].clone()),
                 Transform::from_xyz(px, py, layers::GROUND),

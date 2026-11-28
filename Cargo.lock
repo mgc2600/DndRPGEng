@@ -2500,12 +2500,16 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "dnd_net",
+ "dnd_rules",
  "dnd_world",
 ]
 
 [[package]]
 name = "dnd_net"
 version = "0.1.0"
+dependencies = [
+ "dnd_world",
+]
 
 [[package]]
 name = "dnd_rules"
@@ -2514,6 +2518,9 @@ version = "0.1.0"
 [[package]]
 name = "dnd_world"
 version = "0.1.0"
+dependencies = [
+ "dnd_rules",
+]
 
 [[package]]
 name = "document-features"

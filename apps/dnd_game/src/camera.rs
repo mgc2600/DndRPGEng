@@ -10,7 +10,15 @@ pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, follow_target.run_if(in_state(AppState::InGame)));
+        app.add_systems(Update, follow_target.run_if(in_state(AppState::InGame)))
+            .add_systems(OnEnter(AppState::MainMenu), reset_camera);
+    }
+}
+
+fn reset_camera(mut camera: Query<&mut Transform, With<Camera2d>>) {
+    if let Ok(mut tf) = camera.single_mut() {
+        tf.translation.x = 0.0;
+        tf.translation.y = 0.0;
     }
 }
 
