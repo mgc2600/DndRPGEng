@@ -2,7 +2,10 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
-use dnd_net::{may_issue, Audience, EntityId, GameCommand, GameEvent, PlayerId, Role};
+use dnd_ai::{think, AiConfig, AiMemory, AiSelf, Other, WorldView};
+use dnd_net::{
+    may_issue, Audience, Controller, EntityId, GameCommand, GameEvent, PlayerId, Role, Team,
+};
 use dnd_rules::checks::{roll_skill, skill_check, RollMode};
 use dnd_rules::cooldown::Cooldowns;
 use dnd_rules::dice::Rng;
@@ -12,14 +15,12 @@ use dnd_world::obstacles::{
 };
 use dnd_world::TileMap;
 
-use crate::camera::CameraTarget;
 use crate::layers;
 use crate::menu::SessionConfig;
 use crate::states::{AppState, SessionEntity};
 use crate::world::WorldMap;
 
-pub const PLAYER_ENTITY: EntityId = EntityId(1);
-pub const ENEMY_ENTITY: EntityId = EntityId(100);
+const PLAYER_ENTITY: EntityId = EntityId(1);
 const SPEED: f32 = 120.0;
 const ACTOR_HALF: f32 = 12.0;
 
@@ -52,8 +53,18 @@ pub struct CommandQueue(pub Vec<(Role, GameCommand)>);
 #[derive(Resource, Default)]
 pub struct EventQueue(pub Vec<GameEvent>);
 
+/// Everything the server knows about one creature.
+struct Creature {
+    name: String,
+    team: Team,
+    controller: Controller,
+    profile: CheckProfile,
+    /// Where an AI creature wanders around and returns to.
+    home: (f32, f32),
+}
+
 #[derive(Resource, Default)]
-struct Owners(HashMap<EntityId, PlayerId>);
+struct Creatures(HashMap<EntityId, Creature>);
 
 /// Waypoints each entity is walking along (click-to-move).
 #[derive(Resource, Default)]
@@ -66,13 +77,23 @@ struct Obstacles(ObstacleSet);
 #[derive(Resource, Default)]
 struct PlayerKnowledge(HashMap<PlayerId, Knowledge>);
 
-/// Rules profile for each entity that can make checks.
-#[derive(Resource, Default)]
-struct Characters(HashMap<EntityId, CheckProfile>);
-
 /// One shared cooldown per player for every skill check. The DM sets its length.
 #[derive(Resource, Default)]
 struct CheckCooldowns(Cooldowns<PlayerId>);
+
+/// Seconds of play on the server. Frozen while paused.
+#[derive(Resource, Default)]
+struct ServerClock(f32);
+
+#[derive(Resource, Default)]
+struct AiSettings(AiConfig);
+
+#[derive(Resource, Default)]
+struct AiMemories(HashMap<EntityId, AiMemory>);
+
+/// When the AI next gets to think (server seconds).
+#[derive(Resource, Default)]
+struct AiTimer(f32);
 
 #[derive(Resource)]
 struct GameRng(Rng);
@@ -87,12 +108,16 @@ impl Default for GameRng {
     }
 }
 
-/// The entity this screen's role controls.
-pub fn controlled_entity(role: Role) -> EntityId {
-    match role {
-        Role::Player(_) => PLAYER_ENTITY,
-        Role::Dm => ENEMY_ENTITY,
+/// The player who drives this creature, if any.
+fn owner_of(creatures: &Creatures, entity: EntityId) -> Option<PlayerId> {
+    match creatures.0.get(&entity)?.controller {
+        Controller::Player(p) => Some(p),
+        _ => None,
     }
+}
+
+fn audience_for(creatures: &Creatures, entity: EntityId) -> Audience {
+    owner_of(creatures, entity).map_or(Audience::Dm, Audience::Player)
 }
 
 pub fn position_of(actors: &Query<(&Actor, &Transform)>, id: EntityId) -> Option<(f32, f32)> {
@@ -112,12 +137,15 @@ impl Plugin for SessionPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CommandQueue>()
             .init_resource::<EventQueue>()
-            .init_resource::<Owners>()
+            .init_resource::<Creatures>()
             .init_resource::<Paths>()
             .init_resource::<Obstacles>()
             .init_resource::<PlayerKnowledge>()
-            .init_resource::<Characters>()
             .init_resource::<CheckCooldowns>()
+            .init_resource::<ServerClock>()
+            .init_resource::<AiSettings>()
+            .init_resource::<AiMemories>()
+            .init_resource::<AiTimer>()
             .init_resource::<GameRng>()
             .configure_sets(
                 Update,
@@ -137,7 +165,8 @@ impl Plugin for SessionPlugin {
             .add_systems(
                 Update,
                 (
-                    tick_cooldowns,
+                    tick_clock,
+                    run_ai,
                     apply_commands,
                     follow_paths,
                     trigger_traps,
@@ -152,16 +181,23 @@ impl Plugin for SessionPlugin {
 fn reset_session(mut commands: Commands) {
     commands.insert_resource(CommandQueue::default());
     commands.insert_resource(EventQueue::default());
-    commands.insert_resource(Owners::default());
+    commands.insert_resource(Creatures::default());
     commands.insert_resource(Paths::default());
     commands.insert_resource(Obstacles::default());
     commands.insert_resource(PlayerKnowledge::default());
-    commands.insert_resource(Characters::default());
     commands.insert_resource(CheckCooldowns::default());
+    commands.insert_resource(ServerClock::default());
+    commands.insert_resource(AiMemories::default());
+    commands.insert_resource(AiTimer::default());
 }
 
-/// Only counts while playing, so pausing freezes cooldowns.
-fn tick_cooldowns(time: Res<Time>, mut cooldowns: ResMut<CheckCooldowns>) {
+/// Only counts while playing, so pausing freezes cooldowns and the AI.
+fn tick_clock(
+    time: Res<Time>,
+    mut clock: ResMut<ServerClock>,
+    mut cooldowns: ResMut<CheckCooldowns>,
+) {
+    clock.0 += time.delta_secs();
     cooldowns.0.tick(time.delta_secs());
 }
 
@@ -184,6 +220,30 @@ fn demo_profile() -> CheckProfile {
             (Skill::Stealth, Proficiency::Proficient),
             (Skill::Acrobatics, Proficiency::Proficient),
         ],
+    }
+}
+
+/// Placeholder goblin. Real monsters will come from data files.
+fn monster_profile() -> CheckProfile {
+    CheckProfile {
+        abilities: Abilities {
+            strength: 8,
+            dexterity: 14,
+            constitution: 10,
+            intelligence: 10,
+            wisdom: 8,
+            charisma: 8,
+        },
+        level: 1,
+        proficiencies: vec![(Skill::Stealth, Proficiency::Proficient)],
+    }
+}
+
+fn team_color(team: Team) -> Color {
+    match team {
+        Team::Players => Color::srgb(0.95, 0.80, 0.20),
+        Team::Monsters => Color::srgb(0.85, 0.20, 0.20),
+        Team::Neutral => Color::srgb(0.60, 0.60, 0.70),
     }
 }
 
@@ -247,43 +307,59 @@ fn demo_obstacles() -> ObstacleSet {
 fn spawn_world(
     mut commands: Commands,
     cfg: Res<SessionConfig>,
-    mut owners: ResMut<Owners>,
+    mut creatures: ResMut<Creatures>,
     mut map: ResMut<WorldMap>,
     mut obstacles: ResMut<Obstacles>,
-    mut chars: ResMut<Characters>,
     mut events: ResMut<EventQueue>,
     cooldowns: Res<CheckCooldowns>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
 ) {
-    owners.0.clear();
-    chars.0.clear();
+    creatures.0.clear();
     let mesh = meshes.add(Rectangle::new(ACTOR_HALF * 2.0, ACTOR_HALF * 2.0));
 
+    // In id order, so every screen sees the same list.
+    let mut roster: Vec<(EntityId, Creature)> = Vec::new();
     if let Role::Player(p) = cfg.role {
-        owners.0.insert(PLAYER_ENTITY, p);
-        chars.0.insert(PLAYER_ENTITY, demo_profile());
-        commands.spawn((
-            SessionEntity,
-            Actor(PLAYER_ENTITY),
-            CameraTarget,
-            Mesh2d(mesh.clone()),
-            MeshMaterial2d(materials.add(Color::srgb(0.95, 0.80, 0.20))),
-            Transform::from_xyz(-60.0, 0.0, layers::ACTORS),
+        roster.push((
+            PLAYER_ENTITY,
+            Creature {
+                name: "Hero".to_string(),
+                team: Team::Players,
+                controller: Controller::Player(p),
+                profile: demo_profile(),
+                home: (-60.0, 0.0),
+            },
         ));
     }
-
-    // The enemy has no owner: only the DM (or, later, the AI) can move it.
-    let mut enemy = commands.spawn((
-        SessionEntity,
-        Actor(ENEMY_ENTITY),
-        Mesh2d(mesh),
-        MeshMaterial2d(materials.add(Color::srgb(0.85, 0.20, 0.20))),
-        Transform::from_xyz(60.0, 0.0, layers::ACTORS),
-    ));
-    // In DM mode there's no player character, so the camera follows the enemy you control.
-    if matches!(cfg.role, Role::Dm) {
-        enemy.insert(CameraTarget);
+    // Monsters start on AI. In DM mode the DM can take any of them over.
+    for (id, name, tile) in [(100, "Goblin A", (20, 4)), (101, "Goblin B", (38, 16))] {
+        roster.push((
+            EntityId(id),
+            Creature {
+                name: name.to_string(),
+                team: Team::Monsters,
+                controller: Controller::Ai,
+                profile: monster_profile(),
+                home: map.0.tile_center(tile.0, tile.1),
+            },
+        ));
+    }
+    for (id, c) in roster {
+        events.0.push(GameEvent::Spawned {
+            entity: id,
+            name: c.name.clone(),
+            team: c.team,
+            controller: c.controller,
+        });
+        commands.spawn((
+            SessionEntity,
+            Actor(id),
+            Mesh2d(mesh.clone()),
+            MeshMaterial2d(materials.add(team_color(c.team))),
+            Transform::from_xyz(c.home.0, c.home.1, layers::ACTORS),
+        ));
+        creatures.0.insert(id, c);
     }
 
     events.0.push(GameEvent::CheckCooldownSetting { seconds: cooldowns.0.duration() });
@@ -316,10 +392,6 @@ fn revealed(audience: Audience, o: &Obstacle) -> GameEvent {
             .map(|a| format!("{} ({})", a.label, a.skill.name()))
             .collect(),
     }
-}
-
-fn audience_for(owners: &Owners, entity: EntityId) -> Audience {
-    owners.0.get(&entity).map_or(Audience::Dm, |p| Audience::Player(*p))
 }
 
 fn say(events: &mut EventQueue, audience: Audience, text: impl Into<String>) {
@@ -370,6 +442,71 @@ fn spring_trap(obstacles: &mut ObstacleSet, id: ObstacleId, events: &mut EventQu
     events.0.push(GameEvent::Resolved { obstacle: id });
 }
 
+/// The AI thinks a few times a second. Its commands go through the same
+/// permission check as anyone else's, so it can't cheat.
+#[allow(clippy::too_many_arguments)]
+fn run_ai(
+    clock: Res<ServerClock>,
+    settings: Res<AiSettings>,
+    map: Res<WorldMap>,
+    creatures: Res<Creatures>,
+    mut timer: ResMut<AiTimer>,
+    mut memories: ResMut<AiMemories>,
+    mut rng: ResMut<GameRng>,
+    mut queue: ResMut<CommandQueue>,
+    actors: Query<(&Actor, &Transform)>,
+) {
+    if clock.0 < timer.0 {
+        return;
+    }
+    timer.0 = clock.0 + settings.0.think_interval_secs;
+
+    // Fixed order, so the same seed plays out the same way.
+    let mut ids: Vec<EntityId> = creatures.0.keys().copied().collect();
+    ids.sort_by_key(|id| id.0);
+
+    // What each AI creature can look at: everyone's position.
+    let others: Vec<Other> = ids
+        .iter()
+        .filter_map(|id| {
+            let c = creatures.0.get(id)?;
+            let pos = position_of(&actors, *id)?;
+            Some(Other {
+                id: *id,
+                team: c.team,
+                pos,
+                alive: true,
+                // Hide arrives with the vision rules.
+                hidden_stealth: None,
+            })
+        })
+        .collect();
+    let view = WorldView { map: &map.0, others: &others, now: clock.0 };
+
+    for id in ids {
+        let Some(c) = creatures.0.get(&id) else { continue };
+        if c.controller != Controller::Ai {
+            continue;
+        }
+        let Some(pos) = position_of(&actors, id) else { continue };
+        let me = AiSelf {
+            id,
+            team: c.team,
+            pos,
+            home: c.home,
+            passive_perception: c.profile.passive(Skill::Perception),
+        };
+        let memory = memories.0.entry(id).or_default();
+        for cmd in think(&settings.0, &me, memory, &view, &mut rng.0) {
+            queue.0.push((Role::Ai, cmd));
+        }
+    }
+}
+
+fn controller_text(controller: Controller) -> &'static str {
+    controller.label()
+}
+
 /// "Server" side: validate each request and act on it.
 #[allow(clippy::too_many_arguments)]
 fn apply_commands(
@@ -380,14 +517,14 @@ fn apply_commands(
     mut obstacles: ResMut<Obstacles>,
     mut knowledge: ResMut<PlayerKnowledge>,
     mut cooldowns: ResMut<CheckCooldowns>,
+    mut creatures: ResMut<Creatures>,
+    mut ai_memories: ResMut<AiMemories>,
     mut rng: ResMut<GameRng>,
-    owners: Res<Owners>,
-    chars: Res<Characters>,
     time: Res<Time>,
     actors: Query<(&Actor, &Transform)>,
 ) {
     for (role, cmd) in queue.0.drain(..) {
-        if !may_issue(role, &cmd, |e| owners.0.get(&e).copied()) {
+        if !may_issue(role, &cmd, |e| creatures.0.get(&e).map(|c| c.controller)) {
             continue;
         }
 
@@ -397,6 +534,27 @@ fn apply_commands(
             cooldowns.0.set_duration(seconds);
             events.0.push(GameEvent::CheckCooldownSetting { seconds });
             say(&mut events, Audience::Dm, format!("Skill check cooldown set to {seconds:.0}s."));
+            continue;
+        }
+
+        // DM only: take over a creature, or hand it back to the AI.
+        if let GameCommand::SetController { entity, controller } = &cmd {
+            let (entity, controller) = (*entity, *controller);
+            let here = position_of(&actors, entity);
+            if let Some(c) = creatures.0.get_mut(&entity) {
+                c.controller = controller;
+                paths.0.remove(&entity);
+                ai_memories.0.remove(&entity);
+                // A released creature settles where it stands.
+                if controller == Controller::Ai {
+                    if let Some(pos) = here {
+                        c.home = pos;
+                    }
+                }
+                events.0.push(GameEvent::ControllerChanged { entity, controller });
+                let line = format!("{} is now {}.", c.name, controller_text(controller));
+                say(&mut events, Audience::Dm, line);
+            }
             continue;
         }
 
@@ -414,10 +572,8 @@ fn apply_commands(
             }
             GameCommand::MoveTo { target, .. } => {
                 // Route around the traps this player knows about.
-                let avoid = owners
-                    .0
-                    .get(&entity)
-                    .and_then(|p| knowledge.0.get(p))
+                let avoid = owner_of(&creatures, entity)
+                    .and_then(|p| knowledge.0.get(&p))
                     .map(|k| obstacles.0.avoided_tiles(k))
                     .unwrap_or_default();
                 // An unreachable click leaves any walk in progress alone.
@@ -429,8 +585,7 @@ fn apply_commands(
                 entity,
                 at,
                 from,
-                &owners,
-                &chars,
+                &creatures,
                 &map.0,
                 &obstacles.0,
                 &mut knowledge,
@@ -438,14 +593,9 @@ fn apply_commands(
                 &mut rng.0,
                 &mut events,
             ),
-            GameCommand::Stealth { .. } => stealth(
-                entity,
-                &owners,
-                &chars,
-                &mut cooldowns.0,
-                &mut rng.0,
-                &mut events,
-            ),
+            GameCommand::Stealth { .. } => {
+                stealth(entity, &creatures, &mut cooldowns.0, &mut rng.0, &mut events)
+            }
             GameCommand::Attempt { obstacle, approach, .. } => {
                 paths.0.remove(&entity); // attempting something means standing still
                 let occupied: Vec<(i32, i32)> = actors
@@ -458,8 +608,7 @@ fn apply_commands(
                     approach,
                     from,
                     &occupied,
-                    &owners,
-                    &chars,
+                    &creatures,
                     &mut map.0,
                     &mut obstacles.0,
                     &knowledge,
@@ -468,7 +617,7 @@ fn apply_commands(
                     &mut events,
                 );
             }
-            GameCommand::SetCheckCooldown { .. } => {}
+            GameCommand::SetCheckCooldown { .. } | GameCommand::SetController { .. } => {}
         }
     }
 }
@@ -478,8 +627,7 @@ fn perceive(
     entity: EntityId,
     at: Option<(f32, f32)>,
     from: (f32, f32),
-    owners: &Owners,
-    chars: &Characters,
+    creatures: &Creatures,
     map: &TileMap,
     obstacles: &ObstacleSet,
     knowledge: &mut PlayerKnowledge,
@@ -487,8 +635,9 @@ fn perceive(
     rng: &mut Rng,
     events: &mut EventQueue,
 ) {
-    let audience = audience_for(owners, entity);
-    let (Some(&player), Some(profile)) = (owners.0.get(&entity), chars.0.get(&entity)) else {
+    let audience = audience_for(creatures, entity);
+    let (Some(player), Some(creature)) = (owner_of(creatures, entity), creatures.0.get(&entity))
+    else {
         say(events, audience, "This creature can't make Perception checks yet.");
         return;
     };
@@ -509,7 +658,7 @@ fn perceive(
     };
 
     start_cooldown(player, audience, cooldowns, events);
-    let roll = roll_skill(profile, Skill::Perception, RollMode::Normal, rng);
+    let roll = roll_skill(&creature.profile, Skill::Perception, RollMode::Normal, rng);
     let k = knowledge.0.entry(player).or_default();
     let found = obstacles.perception_scan(map, from, origin, SCAN_RADIUS_TILES, roll.total, k);
 
@@ -527,14 +676,14 @@ fn perceive(
 
 fn stealth(
     entity: EntityId,
-    owners: &Owners,
-    chars: &Characters,
+    creatures: &Creatures,
     cooldowns: &mut Cooldowns<PlayerId>,
     rng: &mut Rng,
     events: &mut EventQueue,
 ) {
-    let audience = audience_for(owners, entity);
-    let (Some(&player), Some(profile)) = (owners.0.get(&entity), chars.0.get(&entity)) else {
+    let audience = audience_for(creatures, entity);
+    let (Some(player), Some(creature)) = (owner_of(creatures, entity), creatures.0.get(&entity))
+    else {
         say(events, audience, "This creature can't make Stealth checks yet.");
         return;
     };
@@ -542,7 +691,7 @@ fn stealth(
         return;
     }
     start_cooldown(player, audience, cooldowns, events);
-    let roll = roll_skill(profile, Skill::Stealth, RollMode::Normal, rng);
+    let roll = roll_skill(&creature.profile, Skill::Stealth, RollMode::Normal, rng);
     say(
         events,
         audience,
@@ -560,8 +709,7 @@ fn attempt(
     approach: usize,
     from: (f32, f32),
     occupied: &[(i32, i32)],
-    owners: &Owners,
-    chars: &Characters,
+    creatures: &Creatures,
     map: &mut TileMap,
     obstacles: &mut ObstacleSet,
     knowledge: &PlayerKnowledge,
@@ -569,8 +717,9 @@ fn attempt(
     rng: &mut Rng,
     events: &mut EventQueue,
 ) {
-    let audience = audience_for(owners, entity);
-    let (Some(&player), Some(profile)) = (owners.0.get(&entity), chars.0.get(&entity)) else {
+    let audience = audience_for(creatures, entity);
+    let (Some(player), Some(creature)) = (owner_of(creatures, entity), creatures.0.get(&entity))
+    else {
         return;
     };
     let Some(o) = obstacles.get(id) else { return };
@@ -603,7 +752,7 @@ fn attempt(
         (o.name.clone(), o.kind, o.tile, o.springs_on_fail, ap.skill, ap.dc, ap.effect);
 
     start_cooldown(player, audience, cooldowns, events);
-    let result = skill_check(profile, skill, dc, RollMode::Normal, rng);
+    let result = skill_check(&creature.profile, skill, dc, RollMode::Normal, rng);
     let rolled = format!(
         "{} {} (d20 {} {:+})",
         skill.name(),
@@ -703,15 +852,20 @@ fn follow_paths(
     });
 }
 
-/// Characters standing on an active trap spring it, hidden or not.
+/// Player characters standing on an active trap spring it, hidden or not.
+/// (Monsters ignore traps for now.)
 fn trigger_traps(
-    owners: Res<Owners>,
+    creatures: Res<Creatures>,
     map: Res<WorldMap>,
     mut obstacles: ResMut<Obstacles>,
     mut events: ResMut<EventQueue>,
     actors: Query<(&Actor, &Transform)>,
 ) {
-    for entity in owners.0.keys() {
+    for (entity, _) in creatures
+        .0
+        .iter()
+        .filter(|(_, c)| matches!(c.controller, Controller::Player(_)))
+    {
         let Some(pos) = position_of(&actors, *entity) else { continue };
         let tile = map.0.world_to_tile(pos.0, pos.1);
         let Some(id) = obstacles.0.active_trap_at(tile) else { continue };
@@ -721,30 +875,27 @@ fn trigger_traps(
 
 /// Passive Perception: flag hidden things nearby as "something is here".
 fn passive_perception(
-    owners: Res<Owners>,
-    chars: Res<Characters>,
+    creatures: Res<Creatures>,
     map: Res<WorldMap>,
     obstacles: Res<Obstacles>,
     mut knowledge: ResMut<PlayerKnowledge>,
     mut events: ResMut<EventQueue>,
     actors: Query<(&Actor, &Transform)>,
 ) {
-    for (entity, player) in owners.0.iter() {
-        let (Some(profile), Some(pos)) = (chars.0.get(entity), position_of(&actors, *entity))
-        else {
-            continue;
-        };
-        let k = knowledge.0.entry(*player).or_default();
+    for (entity, c) in creatures.0.iter() {
+        let Controller::Player(player) = c.controller else { continue };
+        let Some(pos) = position_of(&actors, *entity) else { continue };
+        let k = knowledge.0.entry(player).or_default();
         let flagged = obstacles.0.passive_scan(
             &map.0,
             pos,
             PASSIVE_RANGE_TILES,
-            profile.passive(Skill::Perception),
+            c.profile.passive(Skill::Perception),
             k,
         );
         for id in flagged {
             let Some(o) = obstacles.0.get(id) else { continue };
-            let audience = Audience::Player(*player);
+            let audience = Audience::Player(player);
             events.0.push(GameEvent::Sensed { audience, obstacle: id, tile: o.tile });
             say(&mut events, audience, "Something nearby seems off (marked with an X).");
         }

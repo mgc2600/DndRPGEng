@@ -1,9 +1,11 @@
 use bevy::prelude::*;
 use dnd_net::Role;
 
-use crate::client::{nearby_options, CheckStatus, Marks, MessageLog, Targeting};
+use crate::client::{
+    nearby_options, CheckStatus, Marks, MessageLog, Roster, Selected, Targeting,
+};
 use crate::menu::SessionConfig;
-use crate::session::{controlled_entity, position_of, Actor, GameSet};
+use crate::session::{position_of, Actor, GameSet};
 use crate::states::{AppState, SessionEntity};
 use crate::world::WorldMap;
 
@@ -78,12 +80,15 @@ fn show_hud(mut q: Query<&mut Visibility, HudParts>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_commands_text(
     cfg: Res<SessionConfig>,
     targeting: Res<Targeting>,
     status: Res<CheckStatus>,
     marks: Res<Marks>,
     map: Res<WorldMap>,
+    roster: Res<Roster>,
+    selected: Res<Selected>,
     actors: Query<(&Actor, &Transform)>,
     mut q: Query<&mut Text, With<CommandsText>>,
 ) {
@@ -104,7 +109,7 @@ fn update_commands_text(
                 s += "\n\nPERCEPTION (30 ft radius)\n[F] again: around you\n[Click]: around a spot you can see";
             }
 
-            if let Some(pos) = position_of(&actors, controlled_entity(cfg.role)) {
+            if let Some(pos) = selected.0.and_then(|id| position_of(&actors, id)) {
                 let options = nearby_options(&marks, &map.0, pos);
                 if !options.is_empty() {
                     s += "\n";
@@ -114,8 +119,11 @@ fn update_commands_text(
                 }
             }
         }
-        Role::Dm => {
-            s += "[WASD] Move\n[Click] Move to\n[Esc] Pause\n[X] Exit to main menu";
+        Role::Dm | Role::Ai => {
+            s += "[Tab] Select creature\n[T] Take control / release to AI\n[WASD] Move  [Click] Move to\n   (creatures you control)\n[Esc] Pause\n[X] Exit to main menu";
+            if let Some(entry) = selected.0.and_then(|id| roster.0.get(&id)) {
+                s += &format!("\n\nSelected: {} ({})", entry.name, entry.controller.label());
+            }
             s += &format!(
                 "\n\n[-] [=] Skill check cooldown: {:.0}s",
                 status.cooldown_setting

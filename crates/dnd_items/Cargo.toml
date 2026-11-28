@@ -1,0 +1,9 @@
+[package]
+name = "dnd_items"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dnd_rules = { path = "../dnd_rules" }
+serde = { version = "1", features = ["derive"] }
+ron = "0.8"

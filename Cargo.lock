@@ -430,6 +430,12 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "base64"
+version = "0.21.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
+
+[[package]]
+name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -491,7 +497,7 @@ dependencies = [
  "downcast-rs 2.0.2",
  "either",
  "petgraph",
- "ron",
+ "ron 0.12.3",
  "serde",
  "smallvec",
  "thiserror 2.0.21",
@@ -588,7 +594,7 @@ dependencies = [
  "futures-lite",
  "futures-util",
  "js-sys",
- "ron",
+ "ron 0.12.3",
  "serde",
  "stackfuture",
  "thiserror 2.0.21",
@@ -1014,7 +1020,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "704ec362cc84b5e55e894cbf7500926728ae78aa465da576586185b2f1dce76e"
 dependencies = [
  "async-lock",
- "base64",
+ "base64 0.23.1",
  "bevy_animation",
  "bevy_app",
  "bevy_asset",
@@ -1974,7 +1980,7 @@ dependencies = [
  "bevy_transform",
  "bevy_utils",
  "derive_more",
- "ron",
+ "ron 0.12.3",
  "serde",
  "thiserror 2.0.21",
  "uuid",
@@ -2495,13 +2501,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "dnd_ai"
+version = "0.1.0"
+dependencies = [
+ "dnd_net",
+ "dnd_rules",
+ "dnd_world",
+]
+
+[[package]]
 name = "dnd_game"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "dnd_ai",
  "dnd_net",
  "dnd_rules",
  "dnd_world",
+]
+
+[[package]]
+name = "dnd_items"
+version = "0.1.0"
+dependencies = [
+ "dnd_rules",
+ "ron 0.8.1",
+ "serde",
 ]
 
 [[package]]
@@ -4719,6 +4744,18 @@ dependencies = [
  "num-rational",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "ron"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b91f7eff05f748767f183df4320a63d6936e9c6107d97c9e6bdd9784f4289c94"
+dependencies = [
+ "base64 0.21.7",
+ "bitflags 2.13.2",
+ "serde",
+ "serde_derive",
 ]
 
 [[package]]

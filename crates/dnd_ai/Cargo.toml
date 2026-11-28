@@ -1,0 +1,9 @@
+[package]
+name = "dnd_ai"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dnd_rules = { version = "0.1.0", path = "../dnd_rules" }
+dnd_world = { version = "0.1.0", path = "../dnd_world" }
+dnd_net = { version = "0.1.0", path = "../dnd_net" }

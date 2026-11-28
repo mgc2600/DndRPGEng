@@ -3,16 +3,16 @@ use std::f32::consts::FRAC_PI_4;
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use dnd_net::{GameCommand, GameEvent, Role};
+use dnd_net::{Controller, EntityId, GameCommand, GameEvent, Role, Team};
 use dnd_rules::cooldown::DEFAULT_CHECK_COOLDOWN_SECS;
 use dnd_world::obstacles::{dist_tiles, ObstacleId, ObstacleKind};
 use dnd_world::TileMap;
 
+use crate::camera::CameraTarget;
 use crate::layers;
 use crate::menu::SessionConfig;
 use crate::session::{
-    clear_events, controlled_entity, position_of, Actor, CommandQueue, EventQueue, GameSet,
-    ATTEMPT_RANGE_TILES,
+    clear_events, position_of, Actor, CommandQueue, EventQueue, GameSet, ATTEMPT_RANGE_TILES,
 };
 use crate::states::{AppState, SessionEntity};
 use crate::world::WorldMap;
@@ -69,6 +69,22 @@ impl Default for CheckStatus {
     }
 }
 
+/// A creature this screen knows about.
+pub struct RosterEntry {
+    pub name: String,
+    #[allow(dead_code)]
+    pub team: Team,
+    pub controller: Controller,
+}
+
+#[derive(Resource, Default)]
+pub struct Roster(pub HashMap<EntityId, RosterEntry>);
+
+/// The creature this screen is focused on: a player's hero, or whichever
+/// creature the DM has selected. The camera follows it.
+#[derive(Resource, Default)]
+pub struct Selected(pub Option<EntityId>);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MarkLevel {
     /// Something is here (an X).
@@ -97,6 +113,8 @@ impl Plugin for ClientPlugin {
             .init_resource::<MessageLog>()
             .init_resource::<Marks>()
             .init_resource::<CheckStatus>()
+            .init_resource::<Roster>()
+            .init_resource::<Selected>()
             .add_systems(OnEnter(AppState::MainMenu), reset_client)
             .add_systems(
                 Update,
@@ -109,6 +127,8 @@ impl Plugin for ClientPlugin {
                     apply_log,
                     apply_marks,
                     apply_cooldowns,
+                    apply_roster,
+                    retarget_camera,
                     tick_status,
                     clear_events,
                 )
@@ -123,6 +143,29 @@ fn reset_client(mut commands: Commands) {
     commands.insert_resource(MessageLog::default());
     commands.insert_resource(Marks::default());
     commands.insert_resource(CheckStatus::default());
+    commands.insert_resource(Roster::default());
+    commands.insert_resource(Selected::default());
+}
+
+/// The creature this screen may currently move around: the selected one, but
+/// only if this screen's role is the one driving it.
+pub fn driving(role: Role, selected: &Selected, roster: &Roster) -> Option<EntityId> {
+    let id = selected.0?;
+    let entry = roster.0.get(&id)?;
+    entry.controller.is_driven_by(role).then_some(id)
+}
+
+/// The next creature in id order after `current`, wrapping around.
+fn next_selection(roster: &Roster, current: Option<EntityId>) -> Option<EntityId> {
+    let mut ids: Vec<EntityId> = roster.0.keys().copied().collect();
+    ids.sort_by_key(|e| e.0);
+    if ids.is_empty() {
+        return None;
+    }
+    match current.and_then(|c| ids.iter().position(|e| *e == c)) {
+        Some(i) => Some(ids[(i + 1) % ids.len()]),
+        None => Some(ids[0]),
+    }
 }
 
 /// The (obstacle, approach index, label) options the player can pick with the
@@ -157,9 +200,12 @@ pub fn nearby_options(
 fn gather_input(
     keys: Res<ButtonInput<KeyCode>>,
     cfg: Res<SessionConfig>,
+    selected: Res<Selected>,
+    roster: Res<Roster>,
     mut targeting: ResMut<Targeting>,
     mut queue: ResMut<CommandQueue>,
 ) {
+    let Some(entity) = driving(cfg.role, &selected, &roster) else { return };
     let mut dir = Vec2::ZERO;
     if keys.pressed(KeyCode::KeyW) { dir.y += 1.0; }
     if keys.pressed(KeyCode::KeyS) { dir.y -= 1.0; }
@@ -167,10 +213,7 @@ fn gather_input(
     if keys.pressed(KeyCode::KeyD) { dir.x += 1.0; }
     if dir != Vec2::ZERO {
         let d = dir.normalize();
-        queue.0.push((
-            cfg.role,
-            GameCommand::Move { entity: controlled_entity(cfg.role), dir: (d.x, d.y) },
-        ));
+        queue.0.push((cfg.role, GameCommand::Move { entity, dir: (d.x, d.y) }));
         *targeting = Targeting::Idle;
     }
 }
@@ -179,7 +222,7 @@ fn on_cooldown(log: &mut MessageLog, remaining: f32) {
     push_log(log, format!("Skill checks are on cooldown ({:.0}s left).", remaining.ceil()));
 }
 
-/// F, C, the number keys, the DM's cooldown keys, and mouse clicks.
+/// F, C, the number keys, the DM's keys, and mouse clicks.
 #[allow(clippy::too_many_arguments)]
 fn gather_actions(
     keys: Res<ButtonInput<KeyCode>>,
@@ -190,13 +233,15 @@ fn gather_actions(
     actors: Query<(&Actor, &Transform)>,
     map: Res<WorldMap>,
     marks: Res<Marks>,
+    roster: Res<Roster>,
     cfg: Res<SessionConfig>,
     status: Res<CheckStatus>,
+    mut selected: ResMut<Selected>,
     mut targeting: ResMut<Targeting>,
     mut queue: ResMut<CommandQueue>,
     mut log: ResMut<MessageLog>,
 ) {
-    let me = controlled_entity(cfg.role);
+    let driven = driving(cfg.role, &selected, &roster);
     let is_player = matches!(cfg.role, Role::Player(_));
     let now = time.elapsed_secs();
     let can_check = status.remaining <= 0.0;
@@ -207,7 +252,7 @@ fn gather_actions(
         }
     }
 
-    if is_player {
+    if let Some(me) = driven.filter(|_| is_player) {
         if keys.just_pressed(KeyCode::KeyF) {
             if !can_check {
                 on_cooldown(&mut log, status.remaining);
@@ -244,8 +289,27 @@ fn gather_actions(
                 }
             }
         }
-    } else {
-        // DM: change how long players wait between skill checks.
+    }
+
+    if matches!(cfg.role, Role::Dm) {
+        // Choose a creature; the camera follows it.
+        if keys.just_pressed(KeyCode::Tab) {
+            selected.0 = next_selection(&roster, selected.0);
+        }
+        // Take it over, or hand it back to the AI.
+        if keys.just_pressed(KeyCode::KeyT) {
+            if let Some(id) = selected.0 {
+                let next = roster.0.get(&id).and_then(|e| match e.controller {
+                    Controller::Dm => Some(Controller::Ai),
+                    Controller::Ai => Some(Controller::Dm),
+                    Controller::Player(_) => None,
+                });
+                if let Some(controller) = next {
+                    queue.0.push((cfg.role, GameCommand::SetController { entity: id, controller }));
+                }
+            }
+        }
+        // Change how long players wait between skill checks.
         if keys.just_pressed(KeyCode::Minus) {
             let seconds = (status.cooldown_setting - COOLDOWN_STEP_SECS).max(0.0);
             queue.0.push((cfg.role, GameCommand::SetCheckCooldown { seconds }));
@@ -257,6 +321,7 @@ fn gather_actions(
     }
 
     if mouse.just_pressed(MouseButton::Left) {
+        let Some(me) = driven else { return };
         let (Ok(window), Ok((camera, cam_tf))) = (window.single(), camera.single()) else {
             return;
         };
@@ -308,6 +373,56 @@ fn apply_cooldowns(
                 status.cooldown_setting = *seconds;
             }
             _ => {}
+        }
+    }
+}
+
+/// Learn who exists and who controls them. A player focuses on their own
+/// hero; the DM starts on the first creature.
+fn apply_roster(
+    events: Res<EventQueue>,
+    cfg: Res<SessionConfig>,
+    mut roster: ResMut<Roster>,
+    mut selected: ResMut<Selected>,
+) {
+    for ev in &events.0 {
+        match ev {
+            GameEvent::Spawned { entity, name, team, controller } => {
+                roster.0.insert(
+                    *entity,
+                    RosterEntry { name: name.clone(), team: *team, controller: *controller },
+                );
+                let mine = matches!(
+                    (cfg.role, controller),
+                    (Role::Player(p), Controller::Player(q)) if p == *q
+                );
+                let dm_start = matches!(cfg.role, Role::Dm) && selected.0.is_none();
+                if mine || dm_start {
+                    selected.0 = Some(*entity);
+                }
+            }
+            GameEvent::ControllerChanged { entity, controller } => {
+                if let Some(entry) = roster.0.get_mut(entity) {
+                    entry.controller = *controller;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The camera follows whichever creature is selected.
+fn retarget_camera(
+    selected: Res<Selected>,
+    actors: Query<(Entity, &Actor, Has<CameraTarget>)>,
+    mut commands: Commands,
+) {
+    for (entity, actor, has_target) in &actors {
+        let wanted = selected.0 == Some(actor.0);
+        if wanted && !has_target {
+            commands.entity(entity).insert(CameraTarget);
+        } else if !wanted && has_target {
+            commands.entity(entity).remove::<CameraTarget>();
         }
     }
 }

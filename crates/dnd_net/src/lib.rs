@@ -13,6 +13,8 @@ pub struct EntityId(pub u32);
 pub enum Role {
     Player(PlayerId),
     Dm,
+    /// The server acting for creatures the AI controls. Never a person.
+    Ai,
 }
 
 /// Which side a creature is on.
@@ -33,12 +35,32 @@ impl Team {
     }
 }
 
-/// Who decides what a creature does. Wired into the server in Phase 05b.
+/// Who decides what a creature does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Controller {
     Ai,
     Player(PlayerId),
     Dm,
+}
+
+impl Controller {
+    /// Is a request from `role` coming from whoever drives this creature?
+    pub fn is_driven_by(self, role: Role) -> bool {
+        match (self, role) {
+            (Controller::Ai, Role::Ai) => true,
+            (Controller::Dm, Role::Dm) => true,
+            (Controller::Player(a), Role::Player(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Controller::Ai => "AI-controlled",
+            Controller::Dm => "under DM control",
+            Controller::Player(_) => "player-controlled",
+        }
+    }
 }
 
 /// A request. Anyone can send one; the server decides whether it happens.
@@ -57,6 +79,8 @@ pub enum GameCommand {
     Attempt { entity: EntityId, obstacle: ObstacleId, approach: usize },
     /// DM only: change how long players wait between skill checks.
     SetCheckCooldown { seconds: f32 },
+    /// DM only: take over a creature, or hand it back to the AI.
+    SetController { entity: EntityId, controller: Controller },
 }
 
 impl GameCommand {
@@ -68,7 +92,7 @@ impl GameCommand {
             | GameCommand::Perceive { entity, .. }
             | GameCommand::Stealth { entity }
             | GameCommand::Attempt { entity, .. } => Some(*entity),
-            GameCommand::SetCheckCooldown { .. } => None,
+            GameCommand::SetCheckCooldown { .. } | GameCommand::SetController { .. } => None,
         }
     }
 }
@@ -86,6 +110,7 @@ pub enum Audience {
 impl Audience {
     pub fn includes(self, role: Role) -> bool {
         match (self, role) {
+            (_, Role::Ai) => false, // the AI never watches a screen
             (Audience::Everyone, _) => true,
             (Audience::Dm, Role::Dm) => true,
             (Audience::Dm, _) => false,
@@ -99,6 +124,10 @@ impl Audience {
 #[derive(Clone, Debug)]
 pub enum GameEvent {
     Moved { entity: EntityId, pos: (f32, f32) },
+    /// A creature entered the world.
+    Spawned { entity: EntityId, name: String, team: Team, controller: Controller },
+    /// A creature changed hands (DM took over, or released it to the AI).
+    ControllerChanged { entity: EntityId, controller: Controller },
     /// A line for the message log.
     Log { audience: Audience, text: String },
     /// Passive Perception noticed that *something* is on a tile (not what).
@@ -121,14 +150,18 @@ pub enum GameEvent {
     CheckCooldownSetting { seconds: f32 },
 }
 
+/// May `role` send this command? `controller_of` says who drives each creature.
 pub fn may_issue(
     role: Role,
     cmd: &GameCommand,
-    owner_of: impl Fn(EntityId) -> Option<PlayerId>,
+    controller_of: impl Fn(EntityId) -> Option<Controller>,
 ) -> bool {
     match role {
         Role::Dm => true,
-        Role::Player(p) => cmd.actor().is_some_and(|e| owner_of(e) == Some(p)),
+        _ => cmd
+            .actor()
+            .and_then(|e| controller_of(e))
+            .is_some_and(|c| c.is_driven_by(role)),
     }
 }
 
@@ -136,16 +169,6 @@ pub fn may_issue(
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_players_and_monsters_are_hostile() {
-        assert!(Team::Players.hostile_to(Team::Monsters));
-        assert!(Team::Monsters.hostile_to(Team::Players));
-        assert!(!Team::Players.hostile_to(Team::Players));
-        assert!(!Team::Monsters.hostile_to(Team::Monsters));
-        assert!(!Team::Neutral.hostile_to(Team::Players));
-        assert!(!Team::Players.hostile_to(Team::Neutral));
-    }
-	
     fn all_commands(e: u32) -> Vec<GameCommand> {
         let entity = EntityId(e);
         vec![
@@ -157,15 +180,21 @@ mod tests {
         ]
     }
 
-    fn owner(e: EntityId) -> Option<PlayerId> {
-        if e == EntityId(1) { Some(PlayerId(0)) } else { None }
+    /// 1 = a player's hero, 100 = an AI creature, 101 = a DM-driven creature.
+    fn controller(e: EntityId) -> Option<Controller> {
+        match e.0 {
+            1 => Some(Controller::Player(PlayerId(0))),
+            100 => Some(Controller::Ai),
+            101 => Some(Controller::Dm),
+            _ => None,
+        }
     }
 
     #[test]
     fn dm_can_command_anything() {
-        for e in [1, 100] {
+        for e in [1, 100, 101] {
             for cmd in all_commands(e) {
-                assert!(may_issue(Role::Dm, &cmd, owner));
+                assert!(may_issue(Role::Dm, &cmd, controller));
             }
         }
     }
@@ -174,19 +203,51 @@ mod tests {
     fn player_commands_only_own_entity() {
         let me = Role::Player(PlayerId(0));
         for cmd in all_commands(1) {
-            assert!(may_issue(me, &cmd, owner), "{cmd:?}");
-            assert!(!may_issue(Role::Player(PlayerId(7)), &cmd, owner), "{cmd:?}");
+            assert!(may_issue(me, &cmd, controller), "{cmd:?}");
+            assert!(!may_issue(Role::Player(PlayerId(7)), &cmd, controller), "{cmd:?}");
         }
-        for cmd in all_commands(100) {
-            assert!(!may_issue(me, &cmd, owner), "{cmd:?}");
+        for e in [100, 101] {
+            for cmd in all_commands(e) {
+                assert!(!may_issue(me, &cmd, controller), "{cmd:?}");
+            }
         }
     }
 
     #[test]
-    fn only_the_dm_changes_rules() {
-        let cmd = GameCommand::SetCheckCooldown { seconds: 5.0 };
-        assert!(may_issue(Role::Dm, &cmd, owner));
-        assert!(!may_issue(Role::Player(PlayerId(0)), &cmd, owner));
+    fn ai_commands_only_ai_controlled_creatures() {
+        for cmd in all_commands(100) {
+            assert!(may_issue(Role::Ai, &cmd, controller), "{cmd:?}");
+        }
+        // A player's hero, a DM-driven creature, and an unknown entity are off limits.
+        for e in [1, 101, 999] {
+            for cmd in all_commands(e) {
+                assert!(!may_issue(Role::Ai, &cmd, controller), "{cmd:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_dm_changes_rules_and_control() {
+        let rules = [
+            GameCommand::SetCheckCooldown { seconds: 5.0 },
+            GameCommand::SetController { entity: EntityId(100), controller: Controller::Dm },
+        ];
+        for cmd in &rules {
+            assert!(may_issue(Role::Dm, cmd, controller));
+            assert!(!may_issue(Role::Player(PlayerId(0)), cmd, controller));
+            assert!(!may_issue(Role::Ai, cmd, controller));
+        }
+    }
+
+    #[test]
+    fn controllers_match_their_roles() {
+        let p0 = Role::Player(PlayerId(0));
+        assert!(Controller::Ai.is_driven_by(Role::Ai));
+        assert!(Controller::Dm.is_driven_by(Role::Dm));
+        assert!(Controller::Player(PlayerId(0)).is_driven_by(p0));
+        assert!(!Controller::Player(PlayerId(1)).is_driven_by(p0));
+        assert!(!Controller::Ai.is_driven_by(Role::Dm));
+        assert!(!Controller::Dm.is_driven_by(Role::Ai));
     }
 
     #[test]
@@ -201,5 +262,16 @@ mod tests {
         assert!(Audience::Player(PlayerId(0)).includes(Role::Dm));
         assert!(Audience::Dm.includes(Role::Dm));
         assert!(!Audience::Dm.includes(me));
+        assert!(!Audience::Everyone.includes(Role::Ai));
+    }
+
+    #[test]
+    fn only_players_and_monsters_are_hostile() {
+        assert!(Team::Players.hostile_to(Team::Monsters));
+        assert!(Team::Monsters.hostile_to(Team::Players));
+        assert!(!Team::Players.hostile_to(Team::Players));
+        assert!(!Team::Monsters.hostile_to(Team::Monsters));
+        assert!(!Team::Neutral.hostile_to(Team::Players));
+        assert!(!Team::Players.hostile_to(Team::Neutral));
     }
 }
