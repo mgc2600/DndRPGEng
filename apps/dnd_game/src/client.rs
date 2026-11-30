@@ -9,6 +9,7 @@ use dnd_world::obstacles::{dist_tiles, ObstacleId, ObstacleKind};
 use dnd_world::TileMap;
 
 use crate::camera::CameraTarget;
+use crate::inventory_ui::InventoryPanel;
 use crate::layers;
 use crate::menu::SessionConfig;
 use crate::session::{
@@ -96,9 +97,14 @@ pub enum MarkLevel {
 /// What this player's screen shows for one obstacle.
 pub struct MarkView {
     pub level: MarkLevel,
+    pub kind: Option<ObstacleKind>,
     pub name: String,
     pub tile: (i32, i32),
     pub approaches: Vec<String>,
+    /// Doors only.
+    pub open: bool,
+    /// Doors only.
+    pub locked: bool,
     pub entities: Vec<Entity>,
 }
 
@@ -195,6 +201,24 @@ pub fn nearby_options(
         .collect()
 }
 
+/// The closest door within reach, for the [E] key.
+pub fn nearest_door<'a>(
+    marks: &'a Marks,
+    map: &TileMap,
+    pos: (f32, f32),
+) -> Option<(ObstacleId, &'a MarkView)> {
+    let dist = |m: &MarkView| dist_tiles(pos, map.tile_center(m.tile.0, m.tile.1));
+    marks
+        .0
+        .iter()
+        .filter(|(_, m)| {
+            matches!(m.kind, Some(ObstacleKind::Door | ObstacleKind::Container))
+                && dist(m) <= ATTEMPT_RANGE_TILES
+        })
+        .min_by(|(_, a), (_, b)| dist(a).total_cmp(&dist(b)))
+        .map(|(id, m)| (*id, m))
+}
+
 /// WASD becomes a Move request. Moving cancels a pending Perception target.
 /// Movement is never limited by the skill check cooldown.
 fn gather_input(
@@ -222,7 +246,7 @@ fn on_cooldown(log: &mut MessageLog, remaining: f32) {
     push_log(log, format!("Skill checks are on cooldown ({:.0}s left).", remaining.ceil()));
 }
 
-/// F, C, the number keys, the DM's keys, and mouse clicks.
+/// F, C, E, the number keys, the DM's keys, and mouse clicks.
 #[allow(clippy::too_many_arguments)]
 fn gather_actions(
     keys: Res<ButtonInput<KeyCode>>,
@@ -236,6 +260,7 @@ fn gather_actions(
     roster: Res<Roster>,
     cfg: Res<SessionConfig>,
     status: Res<CheckStatus>,
+    panel: Res<InventoryPanel>,
     mut selected: ResMut<Selected>,
     mut targeting: ResMut<Targeting>,
     mut queue: ResMut<CommandQueue>,
@@ -249,6 +274,17 @@ fn gather_actions(
     if let Targeting::Perception { started } = *targeting {
         if now - started > TARGETING_SECS {
             *targeting = Targeting::Idle;
+        }
+    }
+
+    // Anyone who is driving a creature can open and close doors with E.
+    if let Some(me) = driven {
+        if keys.just_pressed(KeyCode::KeyE) {
+            if let Some(pos) = position_of(&actors, me) {
+                if let Some((door, _)) = nearest_door(&marks, &map.0, pos) {
+                    queue.0.push((cfg.role, GameCommand::Interact { entity: me, obstacle: door }));
+                }
+            }
         }
     }
 
@@ -275,7 +311,8 @@ fn gather_actions(
         if let Some(pos) = position_of(&actors, me) {
             let options = nearby_options(&marks, &map.0, pos);
             for (i, key) in APPROACH_KEYS.iter().enumerate() {
-                if !keys.just_pressed(*key) {
+                // While the inventory is open the number keys belong to it.
+                if panel.open || !keys.just_pressed(*key) {
                     continue;
                 }
                 let Some((obstacle, approach, _)) = options.get(i) else { continue };
@@ -434,6 +471,7 @@ fn tick_status(time: Res<Time>, mut status: ResMut<CheckStatus>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_shape(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -442,13 +480,14 @@ fn spawn_shape(
     size: (f32, f32),
     angle: f32,
     color: Color,
+    z: f32,
 ) -> Entity {
     commands
         .spawn((
             SessionEntity,
             Mesh2d(meshes.add(Rectangle::new(size.0, size.1))),
             MeshMaterial2d(materials.add(color)),
-            Transform::from_xyz(center.0, center.1, layers::DECOR)
+            Transform::from_xyz(center.0, center.1, z)
                 .with_rotation(Quat::from_rotation_z(angle)),
         ))
         .id()
@@ -469,6 +508,8 @@ fn apply_marks(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
 ) {
+    let base = layers::DECOR;
+    let top = layers::DECOR + 0.1;
     for ev in &events.0 {
         match ev {
             GameEvent::Sensed { audience, obstacle, tile } if audience.includes(cfg.role) => {
@@ -478,47 +519,102 @@ fn apply_marks(
                 let c = world.0.tile_center(tile.0, tile.1);
                 let yellow = Color::srgb(0.95, 0.85, 0.20);
                 let entities = vec![
-                    spawn_shape(&mut commands, &mut meshes, &mut materials, c, (22.0, 4.0), FRAC_PI_4, yellow),
-                    spawn_shape(&mut commands, &mut meshes, &mut materials, c, (22.0, 4.0), -FRAC_PI_4, yellow),
+                    spawn_shape(&mut commands, &mut meshes, &mut materials, c, (22.0, 4.0), FRAC_PI_4, yellow, base),
+                    spawn_shape(&mut commands, &mut meshes, &mut materials, c, (22.0, 4.0), -FRAC_PI_4, yellow, base),
                 ];
                 marks.0.insert(
                     *obstacle,
                     MarkView {
                         level: MarkLevel::Sensed,
+                        kind: None,
                         name: String::new(),
                         tile: *tile,
                         approaches: Vec::new(),
+                        open: false,
+                        locked: false,
                         entities,
                     },
                 );
             }
-            GameEvent::Revealed { audience, obstacle, kind, tile, name, approaches }
+            GameEvent::Revealed { audience, obstacle, kind, tile, name, approaches, open, locked }
                 if audience.includes(cfg.role) =>
             {
-                // Also used to redraw an obstacle that moved: replace the old mark.
+                // Also used to redraw an obstacle that moved or changed state.
                 if let Some(old) = marks.0.remove(obstacle) {
                     despawn_mark(&mut commands, old);
                 }
                 let c = world.0.tile_center(tile.0, tile.1);
+                let wood = Color::srgb(0.40, 0.25, 0.12);
                 let entities = match kind {
                     // Orange diamond
                     ObstacleKind::Trap => vec![spawn_shape(
                         &mut commands, &mut meshes, &mut materials, c, (18.0, 18.0), FRAC_PI_4,
-                        Color::srgb(0.90, 0.35, 0.10),
+                        Color::srgb(0.90, 0.35, 0.10), base,
                     )],
                     // Brown block
                     ObstacleKind::Barrier => vec![spawn_shape(
                         &mut commands, &mut meshes, &mut materials, c, (28.0, 28.0), 0.0,
-                        Color::srgb(0.50, 0.33, 0.18),
+                        Color::srgb(0.50, 0.33, 0.18), base,
                     )],
+                    // A chest: a wooden box with a red lock if locked, a gold clasp if
+                    // shut, or a dark open lid once it has been emptied.
+                    ObstacleKind::Container => {
+                        let mut parts = vec![spawn_shape(
+                            &mut commands, &mut meshes, &mut materials, c, (26.0, 20.0), 0.0,
+                            Color::srgb(0.50, 0.32, 0.14), base,
+                        )];
+                        if *open {
+                            parts.push(spawn_shape(
+                                &mut commands, &mut meshes, &mut materials, (c.0, c.1 + 4.0), (26.0, 8.0), 0.0,
+                                Color::srgb(0.20, 0.12, 0.05), top,
+                            ));
+                        } else if *locked {
+                            parts.push(spawn_shape(
+                                &mut commands, &mut meshes, &mut materials, c, (8.0, 8.0), 0.0,
+                                Color::srgb(0.85, 0.15, 0.15), top,
+                            ));
+                        } else {
+                            parts.push(spawn_shape(
+                                &mut commands, &mut meshes, &mut materials, c, (6.0, 6.0), 0.0,
+                                Color::srgb(0.95, 0.80, 0.20), top,
+                            ));
+                        }
+                        parts
+                    }
+                    // An open door: a thin slab swung against the edge of its tile.
+                    ObstacleKind::Door if *open => vec![spawn_shape(
+                        &mut commands, &mut meshes, &mut materials, (c.0 - 12.0, c.1), (6.0, 30.0), 0.0,
+                        wood, base,
+                    )],
+                    // A closed door: dark wood, with a gold knob, or a red lock if locked.
+                    ObstacleKind::Door => {
+                        let mut parts = vec![spawn_shape(
+                            &mut commands, &mut meshes, &mut materials, c, (30.0, 30.0), 0.0, wood, base,
+                        )];
+                        if *locked {
+                            parts.push(spawn_shape(
+                                &mut commands, &mut meshes, &mut materials, c, (10.0, 10.0), 0.0,
+                                Color::srgb(0.85, 0.15, 0.15), top,
+                            ));
+                        } else {
+                            parts.push(spawn_shape(
+                                &mut commands, &mut meshes, &mut materials, (c.0 + 9.0, c.1), (6.0, 6.0), 0.0,
+                                Color::srgb(0.95, 0.80, 0.20), top,
+                            ));
+                        }
+                        parts
+                    }
                 };
                 marks.0.insert(
                     *obstacle,
                     MarkView {
                         level: MarkLevel::Revealed,
+                        kind: Some(*kind),
                         name: name.clone(),
                         tile: *tile,
                         approaches: approaches.clone(),
+                        open: *open,
+                        locked: *locked,
                         entities,
                     },
                 );

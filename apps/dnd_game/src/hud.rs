@@ -1,8 +1,9 @@
 use bevy::prelude::*;
 use dnd_net::Role;
+use dnd_world::obstacles::ObstacleKind;
 
 use crate::client::{
-    nearby_options, CheckStatus, Marks, MessageLog, Roster, Selected, Targeting,
+    nearby_options, nearest_door, CheckStatus, Marks, MessageLog, Roster, Selected, Targeting,
 };
 use crate::menu::SessionConfig;
 use crate::session::{position_of, Actor, GameSet};
@@ -94,10 +95,11 @@ fn update_commands_text(
 ) {
     let Ok(mut text) = q.single_mut() else { return };
     let mut s = String::new();
+    let pos = selected.0.and_then(|id| position_of(&actors, id));
 
     match cfg.role {
         Role::Player(_) => {
-            s += "[WASD] Move\n[Click] Move to\n[F] Perception Check\n[C] Stealth Check\n[Esc] Pause\n[X] Exit to main menu";
+            s += "[WASD] Move\n[Click] Move to\n[E] Open / close a door\n[F] Perception Check\n[C] Stealth Check\n[I] Inventory\n[Esc] Pause\n[X] Exit to main menu";
 
             if status.remaining > 0.0 {
                 s += &format!("\n\nSkill checks ready in {:.0}s", status.remaining.ceil());
@@ -108,19 +110,9 @@ fn update_commands_text(
             if matches!(*targeting, Targeting::Perception { .. }) {
                 s += "\n\nPERCEPTION (30 ft radius)\n[F] again: around you\n[Click]: around a spot you can see";
             }
-
-            if let Some(pos) = selected.0.and_then(|id| position_of(&actors, id)) {
-                let options = nearby_options(&marks, &map.0, pos);
-                if !options.is_empty() {
-                    s += "\n";
-                    for (i, (_, _, label)) in options.iter().enumerate() {
-                        s += &format!("\n[{}] {}", i + 1, label);
-                    }
-                }
-            }
         }
         Role::Dm | Role::Ai => {
-            s += "[Tab] Select creature\n[T] Take control / release to AI\n[WASD] Move  [Click] Move to\n   (creatures you control)\n[Esc] Pause\n[X] Exit to main menu";
+            s += "[Tab] Select creature\n[T] Take control / release to AI\n[WASD] Move  [Click] Move to\n[E] Open / close a door\n   (creatures you control)\n[Esc] Pause\n[X] Exit to main menu";
             if let Some(entry) = selected.0.and_then(|id| roster.0.get(&id)) {
                 s += &format!("\n\nSelected: {} ({})", entry.name, entry.controller.label());
             }
@@ -128,6 +120,32 @@ fn update_commands_text(
                 "\n\n[-] [=] Skill check cooldown: {:.0}s",
                 status.cooldown_setting
             );
+        }
+    }
+
+    // What the selected creature can do with what's next to it.
+    if let Some(pos) = pos {
+        if let Some((_, thing)) = nearest_door(&marks, &map.0, pos) {
+            let chest = thing.kind == Some(ObstacleKind::Container);
+            let line = if thing.locked {
+                format!("[E] Try the locked {}", thing.name)
+            } else if chest && thing.open {
+                format!("The {} is empty", thing.name)
+            } else if thing.open {
+                format!("[E] Close {}", thing.name)
+            } else {
+                format!("[E] Open {}", thing.name)
+            };
+            s += &format!("\n\n{line}");
+        }
+        if matches!(cfg.role, Role::Player(_)) {
+            let options = nearby_options(&marks, &map.0, pos);
+            if !options.is_empty() {
+                s += "\n";
+                for (i, (_, _, label)) in options.iter().enumerate() {
+                    s += &format!("\n[{}] {}", i + 1, label);
+                }
+            }
         }
     }
 

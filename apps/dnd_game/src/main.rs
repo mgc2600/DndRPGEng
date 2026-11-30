@@ -3,6 +3,8 @@ use bevy::prelude::*;
 mod camera;
 mod client;
 mod hud;
+mod inventory_ui;
+mod items;
 mod layers;
 mod menu;
 mod session;
@@ -28,6 +30,8 @@ fn main() {
             camera::CameraPlugin,
             client::ClientPlugin,
             hud::HudPlugin,
+            items::ItemsPlugin,
+            inventory_ui::InventoryUiPlugin,
         ))
         .add_systems(Startup, |mut commands: Commands| {
             commands.spawn(Camera2d);

@@ -1,4 +1,4 @@
-//! Traps and barriers: pure data and rules, no graphics.
+//! Traps, barriers and doors: pure data and rules, no graphics.
 //!
 //! The server holds the truth (`ObstacleSet`). Each player has their own
 //! `Knowledge` of it, which decides what they see, what pathfinding avoids,
@@ -24,6 +24,11 @@ pub enum ObstacleKind {
     Trap,
     /// Blocks the way until dealt with. Usually in plain sight.
     Barrier,
+    /// Blocks movement and sight while closed. Opens, closes and can be locked.
+    Door,
+    /// A chest or similar. Always blocks movement. Can be locked. Opening it
+    /// hands over its contents (the game keeps those, not this crate).
+    Container,
 }
 
 /// What a successful approach does.
@@ -37,6 +42,8 @@ pub enum Effect {
     Pull,
     /// The actor hops over the obstacle and lands on the far side. It stays.
     Leap,
+    /// Unlocks a locked door. It stays closed.
+    Unlock,
 }
 
 /// One way to deal with an obstacle: a skill check against a DC.
@@ -47,11 +54,19 @@ pub struct Approach {
     pub skill: Skill,
     pub dc: i32,
     pub effect: Effect,
+    /// A tool you must be carrying to try this, by name (for example "thieves' tools").
+    pub tool: Option<String>,
 }
 
 impl Approach {
     pub fn new(label: &str, skill: Skill, dc: i32, effect: Effect) -> Self {
-        Self { label: label.to_string(), skill, dc, effect }
+        Self { label: label.to_string(), skill, dc, effect, tool: None }
+    }
+
+    /// Require a tool for this approach.
+    pub fn with_tool(mut self, tool: &str) -> Self {
+        self.tool = Some(tool.to_string());
+        self
     }
 }
 
@@ -68,6 +83,10 @@ pub struct Obstacle {
     pub approaches: Vec<Approach>,
     /// False once disarmed, cleared or sprung.
     pub active: bool,
+    /// Doors only: is it standing open?
+    pub open: bool,
+    /// Doors only: is it locked? (A locked door is always closed.)
+    pub locked: bool,
 }
 
 impl Obstacle {
@@ -125,6 +144,84 @@ impl ObstacleSet {
     pub fn move_to(&mut self, id: ObstacleId, tile: (i32, i32)) {
         if let Some(o) = self.obstacles.iter_mut().find(|o| o.id == id) {
             o.tile = tile;
+        }
+    }
+
+    /// Unlock a door. It stays closed.
+    pub fn unlock(&mut self, id: ObstacleId) {
+        if let Some(o) = self.obstacles.iter_mut().find(|o| o.id == id) {
+            o.locked = false;
+        }
+    }
+
+    /// Open or close a door. Returns whether it is open afterwards.
+    /// A locked door won't budge, and a door can't close on someone standing in it.
+    pub fn toggle_door(
+        &mut self,
+        id: ObstacleId,
+        occupied: &[(i32, i32)],
+    ) -> Result<bool, &'static str> {
+        let Some(o) = self
+            .obstacles
+            .iter_mut()
+            .find(|o| o.id == id && o.kind == ObstacleKind::Door)
+        else {
+            return Err("That isn't a door.");
+        };
+        if o.locked {
+            return Err("It's locked.");
+        }
+        if o.open {
+            if occupied.contains(&o.tile) {
+                return Err("Something is in the way.");
+            }
+            o.open = false;
+        } else {
+            o.open = true;
+        }
+        Ok(o.open)
+    }
+
+    /// Open a container. Fails if it is locked, or already opened (and emptied).
+    pub fn open_container(&mut self, id: ObstacleId) -> Result<(), &'static str> {
+        let Some(o) = self
+            .obstacles
+            .iter_mut()
+            .find(|o| o.id == id && o.kind == ObstacleKind::Container)
+        else {
+            return Err("That isn't a container.");
+        };
+        if o.locked {
+            return Err("It's locked.");
+        }
+        if o.open {
+            return Err("It's empty.");
+        }
+        o.open = true;
+        Ok(())
+    }
+
+    /// Rebuild which map tiles are blocked or opaque because of obstacles.
+    /// Call it after anything changes (cleared, pushed, door opened or closed).
+    pub fn apply_to_map(&self, map: &mut TileMap) {
+        map.extra_blocked.clear();
+        map.extra_opaque.clear();
+        for o in self.obstacles.iter().filter(|o| o.active) {
+            match o.kind {
+                ObstacleKind::Barrier => {
+                    map.extra_blocked.insert(o.tile);
+                }
+                ObstacleKind::Door => {
+                    if !o.open {
+                        map.extra_blocked.insert(o.tile);
+                        map.extra_opaque.insert(o.tile);
+                    }
+                }
+                ObstacleKind::Container => {
+                    map.extra_blocked.insert(o.tile);
+                }
+                ObstacleKind::Trap => {}
+            }
         }
     }
 
@@ -231,7 +328,7 @@ impl ObstacleSet {
         o: &Obstacle,
         effect: Effect,
     ) -> Result<Shift, &'static str> {
-        if effect == Effect::Clear {
+        if matches!(effect, Effect::Clear | Effect::Unlock) {
             return Ok(Shift::default());
         }
         let d = facing(actor_tile, o.tile);
@@ -241,7 +338,7 @@ impl ObstacleSet {
         let beyond = (o.tile.0 + d.0, o.tile.1 + d.1);
         let behind_actor = (actor_tile.0 - d.0, actor_tile.1 - d.1);
         match effect {
-            Effect::Clear => Ok(Shift::default()),
+            Effect::Clear | Effect::Unlock => Ok(Shift::default()),
             Effect::Push => {
                 if self.tile_free(map, occupied, beyond, o.id) {
                     Ok(Shift { obstacle_to: Some(beyond), actor_to: None })
@@ -271,6 +368,54 @@ impl ObstacleSet {
 mod tests {
     use super::*;
 
+    fn chest(id: u32, tile: (i32, i32), locked: bool) -> Obstacle {
+        Obstacle {
+            id: ObstacleId(id),
+            kind: ObstacleKind::Container,
+            name: "Chest".to_string(),
+            tile,
+            detect_dc: None,
+            springs_on_fail: false,
+            approaches: vec![
+                Approach::new("Pick the lock", Skill::SleightOfHand, 13, Effect::Unlock)
+                    .with_tool("thieves' tools"),
+            ],
+            active: true,
+            open: false,
+            locked,
+        }
+    }
+
+    #[test]
+    fn containers_always_block_movement() {
+        let mut map = TileMap::demo();
+        let mut s = set(vec![chest(6, (20, 10), false)]);
+        s.apply_to_map(&mut map);
+        assert!(map.blocked_at(20, 10));
+        s.open_container(ObstacleId(6)).unwrap();
+        s.apply_to_map(&mut map);
+        assert!(map.blocked_at(20, 10));
+        assert!(!map.extra_opaque.contains(&(20, 10)));
+    }
+
+    #[test]
+    fn locked_containers_stay_shut_and_opened_ones_are_empty() {
+        let mut s = set(vec![chest(6, (20, 10), true)]);
+        assert!(s.open_container(ObstacleId(6)).is_err());
+        s.unlock(ObstacleId(6));
+        assert_eq!(s.open_container(ObstacleId(6)), Ok(()));
+        assert!(s.open_container(ObstacleId(6)).is_err());
+    }
+
+    #[test]
+    fn approaches_can_require_a_tool() {
+        let plain = Approach::new("Force it", Skill::Athletics, 15, Effect::Unlock);
+        assert!(plain.tool.is_none());
+        let picked = Approach::new("Pick", Skill::SleightOfHand, 13, Effect::Unlock)
+            .with_tool("thieves' tools");
+        assert_eq!(picked.tool.as_deref(), Some("thieves' tools"));
+    }
+
     fn trap(id: u32, tile: (i32, i32), dc: i32) -> Obstacle {
         Obstacle {
             id: ObstacleId(id),
@@ -281,6 +426,8 @@ mod tests {
             springs_on_fail: true,
             approaches: vec![Approach::new("Disarm", Skill::SleightOfHand, 13, Effect::Clear)],
             active: true,
+            open: false,
+            locked: false,
         }
     }
 
@@ -294,6 +441,23 @@ mod tests {
             springs_on_fail: false,
             approaches: vec![Approach::new("Push", Skill::Athletics, 13, Effect::Push)],
             active: true,
+            open: false,
+            locked: false,
+        }
+    }
+
+    fn door(id: u32, tile: (i32, i32), locked: bool) -> Obstacle {
+        Obstacle {
+            id: ObstacleId(id),
+            kind: ObstacleKind::Door,
+            name: "Door".to_string(),
+            tile,
+            detect_dc: None,
+            springs_on_fail: false,
+            approaches: vec![Approach::new("Pick the lock", Skill::SleightOfHand, 14, Effect::Unlock)],
+            active: true,
+            open: false,
+            locked,
         }
     }
 
@@ -486,5 +650,56 @@ mod tests {
         let map = TileMap::demo();
         let s = set(vec![boulder(3, (32, 15))]);
         assert!(plan(&s, &map, &[(32, 15)], (32, 15), 3, Effect::Push).is_err());
+    }
+
+    #[test]
+    fn doors_open_and_close_unless_locked() {
+        let mut s = set(vec![door(5, (10, 10), false)]);
+        assert_eq!(s.toggle_door(ObstacleId(5), &[]), Ok(true));
+        assert_eq!(s.toggle_door(ObstacleId(5), &[]), Ok(false));
+        s.obstacles[0].locked = true;
+        assert!(s.toggle_door(ObstacleId(5), &[]).is_err());
+        s.unlock(ObstacleId(5));
+        assert_eq!(s.toggle_door(ObstacleId(5), &[]), Ok(true));
+    }
+
+    #[test]
+    fn a_door_cannot_close_on_someone() {
+        let mut s = set(vec![door(5, (10, 10), false)]);
+        assert_eq!(s.toggle_door(ObstacleId(5), &[]), Ok(true));
+        assert!(s.toggle_door(ObstacleId(5), &[(10, 10)]).is_err());
+        assert!(s.get(ObstacleId(5)).unwrap().open);
+    }
+
+    #[test]
+    fn closed_doors_block_movement_and_sight_open_ones_do_not() {
+        let mut map = TileMap::demo();
+        let mut s = set(vec![door(5, (32, 15), false)]);
+        s.apply_to_map(&mut map);
+        assert!(map.blocked_at(32, 15));
+        assert!(map.extra_opaque.contains(&(32, 15)));
+        s.toggle_door(ObstacleId(5), &[]).unwrap();
+        s.apply_to_map(&mut map);
+        assert!(!map.blocked_at(32, 15));
+        assert!(map.extra_opaque.is_empty());
+    }
+
+    #[test]
+    fn apply_to_map_tracks_barriers() {
+        let mut map = TileMap::demo();
+        let mut s = set(vec![boulder(3, (32, 15))]);
+        s.apply_to_map(&mut map);
+        assert!(map.blocked_at(32, 15));
+        s.resolve(ObstacleId(3));
+        s.apply_to_map(&mut map);
+        assert!(!map.blocked_at(32, 15));
+    }
+
+    #[test]
+    fn unlocking_needs_no_room() {
+        let map = TileMap::demo();
+        let s = set(vec![door(5, (32, 15), true)]);
+        let shift = plan(&s, &map, &[], (31, 14), 5, Effect::Unlock).unwrap();
+        assert_eq!(shift, Shift::default());
     }
 }

@@ -1,0 +1,184 @@
+Tree(
+    id: TreeId("innkeeper"),
+    start: NodeId("greeting"),
+    nodes: [
+        Node(
+            id: NodeId("greeting"),
+            speaker: "Innkeeper Bram",
+            text: "Evening, traveler. The coastal road has been restless lately, though a warm hearth still helps.",
+            on_enter: [
+                SetFlag("met_bram"),
+            ],
+            choices: [
+                Choice(
+                    text: "Read Bram's posture and tone for hidden worries.",
+                    requires: [],
+                    check: Some(SkillCheckSpec(
+                        skill: Insight,
+                        dc: 12,
+                        on_success: Node(NodeId("insight_success")),
+                        on_failure: Node(NodeId("insight_fail")),
+                        retry: false,
+                    )),
+                    next: End,
+                    once: false,
+                    effects: [],
+                ),
+                Choice(
+                    text: "Convince Bram to part with a room discount.",
+                    requires: [],
+                    check: Some(SkillCheckSpec(
+                        skill: Persuasion,
+                        dc: 13,
+                        on_success: Node(NodeId("persuasion_success")),
+                        on_failure: Node(NodeId("persuasion_fail")),
+                        retry: true,
+                    )),
+                    next: End,
+                    once: false,
+                    effects: [],
+                ),
+                Choice(
+                    text: "Ask about the cellar lockbox.",
+                    requires: [
+                        Flag("knows_cellar_rumor"),
+                    ],
+                    check: None,
+                    next: Node(NodeId("cellar_talk")),
+                    once: false,
+                    effects: [],
+                ),
+                Choice(
+                    text: "Ask for local rumors about the island.",
+                    requires: [],
+                    check: None,
+                    next: Node(NodeId("rumors")),
+                    once: true,
+                    effects: [
+                        SetFlag("heard_island_rumor"),
+                    ],
+                ),
+                Choice(
+                    text: "I will be on my way.",
+                    requires: [],
+                    check: None,
+                    next: End,
+                    once: false,
+                    effects: [],
+                ),
+            ],
+        ),
+        Node(
+            id: NodeId("insight_success"),
+            speaker: "Innkeeper Bram",
+            text: "You catch him glancing toward the cellar door—someone paid in advance to keep the back stairs quiet.",
+            on_enter: [],
+            choices: [
+                Choice(
+                    text: "Return to the bar.",
+                    requires: [],
+                    check: None,
+                    next: Node(NodeId("greeting")),
+                    once: false,
+                    effects: [
+                        SetFlag("knows_cellar_rumor"),
+                    ],
+                ),
+                Choice(
+                    text: "Say goodbye for now.",
+                    requires: [],
+                    check: None,
+                    next: End,
+                    once: false,
+                    effects: [
+                        SetFlag("knows_cellar_rumor"),
+                    ],
+                ),
+            ],
+        ),
+        Node(
+            id: NodeId("insight_fail"),
+            speaker: "Innkeeper Bram",
+            text: "Bram simply wipes down the counter with a practiced, unreadable smile.",
+            on_enter: [],
+            choices: [
+                Choice(
+                    text: "Step back to the counter.",
+                    requires: [],
+                    check: None,
+                    next: Node(NodeId("greeting")),
+                    once: false,
+                    effects: [],
+                ),
+            ],
+        ),
+        Node(
+            id: NodeId("persuasion_success"),
+            speaker: "Innkeeper Bram",
+            text: "Fair enough—take the loft room and a bundle of trail rations for the road ahead.",
+            on_enter: [],
+            choices: [
+                Choice(
+                    text: "Collect the rations and end the chat.",
+                    requires: [],
+                    check: None,
+                    next: End,
+                    once: false,
+                    effects: [
+                        GiveItem(id: "trail_rations", qty: 2),
+                    ],
+                ),
+            ],
+        ),
+        Node(
+            id: NodeId("persuasion_fail"),
+            speaker: "Innkeeper Bram",
+            text: "Margins are tight this season, friend. Coin keeps the lantern oil burning.",
+            on_enter: [],
+            choices: [
+                Choice(
+                    text: "Keep talking at the bar.",
+                    requires: [],
+                    check: None,
+                    next: Node(NodeId("greeting")),
+                    once: false,
+                    effects: [],
+                ),
+            ],
+        ),
+        Node(
+            id: NodeId("cellar_talk"),
+            speaker: "Innkeeper Bram",
+            text: "Keep your voice down about the cellar. Whatever was stored down there came off a silent skiff.",
+            on_enter: [],
+            choices: [
+                Choice(
+                    text: "End conversation.",
+                    requires: [],
+                    check: None,
+                    next: End,
+                    once: false,
+                    effects: [
+                        StartQuest("cellar_mystery"),
+                    ],
+                ),
+            ],
+        ),
+        Node(
+            id: NodeId("rumors"),
+            speaker: "Innkeeper Bram",
+            text: "Fishermen say strange chimes echo beneath the cliffs whenever the tide turns.",
+            on_enter: [],
+            choices: [
+                Choice(
+                    text: "Back to the main conversation.",
+                    requires: [],
+                    check: None,
+                    next: Node(NodeId("greeting")),
+                    once: false,
+                    effects: [],
+                ),
+            ],
+        ),
+    ],
+)

@@ -51,8 +51,10 @@ pub struct TileMap {
     pub width: usize,
     pub height: usize,
     pub tiles: Vec<TileKind>,
-    /// Tiles blocked by obstacles (an uncleared barrier), on top of the terrain.
+    /// Tiles blocked by obstacles (an uncleared barrier, a closed door), on top of the terrain.
     pub extra_blocked: HashSet<(i32, i32)>,
+    /// Tiles that block sight because of obstacles (a closed door).
+    pub extra_opaque: HashSet<(i32, i32)>,
 }
 
 impl TileMap {
@@ -68,6 +70,12 @@ impl TileMap {
                     TileKind::Water
                 } else if x == 32 && y != 15 {
                     TileKind::Wall // a long wall with a single gap on the path row
+                } else if (5..=10).contains(&x)
+                    && (22..=27).contains(&y)
+                    && (x == 5 || x == 10 || y == 22 || y == 27)
+                    && !(x == 7 && y == 22)
+                {
+                    TileKind::Wall // a small hut; its door goes in the gap at (7, 22)
                 } else if y == 15 {
                     TileKind::Path
                 } else {
@@ -75,7 +83,13 @@ impl TileMap {
                 };
             }
         }
-        Self { width, height, tiles, extra_blocked: HashSet::new() }
+        Self {
+            width,
+            height,
+            tiles,
+            extra_blocked: HashSet::new(),
+            extra_opaque: HashSet::new(),
+        }
     }
 
     // ---- coordinates -------------------------------------------------
@@ -132,7 +146,8 @@ impl TileMap {
 
     /// Off-map counts as opaque.
     pub fn blocks_sight_at(&self, col: i32, row: i32) -> bool {
-        self.tile_at(col, row).map_or(true, |k| k.blocks_sight())
+        self.extra_opaque.contains(&(col, row))
+            || self.tile_at(col, row).map_or(true, |k| k.blocks_sight())
     }
 
     /// Does a square of half-size `half` centered at (cx, cy) overlap a blocking tile?
@@ -403,5 +418,13 @@ mod tests {
         assert!(map.find_path(from, to, |_, _| false).is_some());
         map.extra_blocked.insert((32, 15));
         assert!(map.find_path(from, to, |_, _| false).is_none());
+    }
+	#[test]
+    fn closed_doors_block_sight() {
+        let mut map = TileMap::demo();
+        let (a, b) = (map.tile_center(30, 15), map.tile_center(34, 15));
+        assert!(map.line_of_sight(a, b));
+        map.extra_opaque.insert((32, 15));
+        assert!(!map.line_of_sight(a, b));
     }
 }

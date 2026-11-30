@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
 use dnd_ai::{think, AiConfig, AiMemory, AiSelf, Other, WorldView};
+use dnd_items::ItemDb;
 use dnd_net::{
     may_issue, Audience, Controller, EntityId, GameCommand, GameEvent, PlayerId, Role, Team,
 };
@@ -16,6 +17,7 @@ use dnd_world::obstacles::{
 use dnd_world::TileMap;
 
 use crate::layers;
+use crate::items::{serve_item_commands, Bags, Contents, ItemData, Loot};
 use crate::menu::SessionConfig;
 use crate::states::{AppState, SessionEntity};
 use crate::world::WorldMap;
@@ -127,6 +129,14 @@ pub fn position_of(actors: &Query<(&Actor, &Transform)>, id: EntityId) -> Option
         .map(|(_, tf)| (tf.translation.x, tf.translation.y))
 }
 
+/// The tile every creature is standing on.
+fn occupied_tiles(map: &TileMap, actors: &Query<(&Actor, &Transform)>) -> Vec<(i32, i32)> {
+    actors
+        .iter()
+        .map(|(_, tf)| map.world_to_tile(tf.translation.x, tf.translation.y))
+        .collect()
+}
+
 pub fn clear_events(mut events: ResMut<EventQueue>) {
     events.0.clear();
 }
@@ -167,6 +177,7 @@ impl Plugin for SessionPlugin {
                 (
                     tick_clock,
                     run_ai,
+                    serve_item_commands,
                     apply_commands,
                     follow_paths,
                     trigger_traps,
@@ -264,7 +275,42 @@ fn demo_obstacles() -> ObstacleSet {
         springs_on_fail,
         approaches,
         active: true,
+        open: false,
+        locked: false,
     };
+
+    // A locked door into the little hut in the northwest.
+    let mut hut_door = obstacle(
+        4,
+        ObstacleKind::Door,
+        "Hut door",
+        (7, 22),
+        None,
+        false,
+        vec![
+            Approach::new("Pick the lock", Skill::SleightOfHand, 14, Effect::Unlock)
+                .with_tool("thieves' tools"),
+            Approach::new("Force it open", Skill::Athletics, 15, Effect::Unlock),
+        ],
+    );
+    hut_door.locked = true;
+
+    // A locked chest inside the hut.
+    let mut chest = obstacle(
+        5,
+        ObstacleKind::Container,
+        "Old chest",
+        (8, 25),
+        None,
+        false,
+        vec![
+            Approach::new("Pick the lock", Skill::SleightOfHand, 13, Effect::Unlock)
+                .with_tool("thieves' tools"),
+            Approach::new("Force it open", Skill::Athletics, 15, Effect::Unlock),
+        ],
+    );
+    chest.locked = true;
+
     ObstacleSet {
         obstacles: vec![
             obstacle(
@@ -299,6 +345,8 @@ fn demo_obstacles() -> ObstacleSet {
                     Approach::new("Leap over", Skill::Acrobatics, 15, Effect::Leap),
                 ],
             ),
+            hut_door,
+            chest,
         ],
     }
 }
@@ -312,6 +360,9 @@ fn spawn_world(
     mut obstacles: ResMut<Obstacles>,
     mut events: ResMut<EventQueue>,
     cooldowns: Res<CheckCooldowns>,
+    items: Res<ItemData>,
+    mut bags: ResMut<Bags>,
+    mut loot: ResMut<Loot>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
 ) {
@@ -359,16 +410,31 @@ fn spawn_world(
             MeshMaterial2d(materials.add(team_color(c.team))),
             Transform::from_xyz(c.home.0, c.home.1, layers::ACTORS),
         ));
+        // Player characters get a pack with the starting kit.
+        if let Controller::Player(p) = c.controller {
+            events.0.push(bags.add_character(&items.0, id, p, c.profile.abilities));
+        }
         creatures.0.insert(id, c);
     }
 
     events.0.push(GameEvent::CheckCooldownSetting { seconds: cooldowns.0.duration() });
 
     obstacles.0 = demo_obstacles();
+    loot.0.clear();
+    loot.0.insert(
+        ObstacleId(5),
+        Contents {
+            items: vec![
+                ("Longsword".to_string(), 1),
+                ("Potion of Healing".to_string(), 1),
+                ("Torch".to_string(), 2),
+            ],
+            coins_cp: 5000, // 50 gp
+        },
+    );
+    // Barriers and closed doors block the map.
+    obstacles.0.apply_to_map(&mut map.0);
     for o in &obstacles.0.obstacles {
-        if o.kind == ObstacleKind::Barrier {
-            map.0.extra_blocked.insert(o.tile);
-        }
         // Plain-sight obstacles are known to everyone. The DM also sees the hidden ones.
         let audience = if o.detect_dc.is_none() {
             Audience::Everyone
@@ -380,17 +446,28 @@ fn spawn_world(
 }
 
 fn revealed(audience: Audience, o: &Obstacle) -> GameEvent {
+    // An unlocked door or chest has nothing left to attempt; [E] handles it.
+    let attemptable =
+        !(matches!(o.kind, ObstacleKind::Door | ObstacleKind::Container) && !o.locked);
     GameEvent::Revealed {
         audience,
         obstacle: o.id,
         kind: o.kind,
         tile: o.tile,
         name: o.name.clone(),
-        approaches: o
-            .approaches
-            .iter()
-            .map(|a| format!("{} ({})", a.label, a.skill.name()))
-            .collect(),
+        approaches: if attemptable {
+            o.approaches
+                .iter()
+                .map(|a| match &a.tool {
+                    Some(tool) => format!("{} ({}, needs {})", a.label, a.skill.name(), tool),
+                    None => format!("{} ({})", a.label, a.skill.name()),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        open: o.open,
+        locked: o.locked,
     }
 }
 
@@ -503,10 +580,6 @@ fn run_ai(
     }
 }
 
-fn controller_text(controller: Controller) -> &'static str {
-    controller.label()
-}
-
 /// "Server" side: validate each request and act on it.
 #[allow(clippy::too_many_arguments)]
 fn apply_commands(
@@ -520,6 +593,9 @@ fn apply_commands(
     mut creatures: ResMut<Creatures>,
     mut ai_memories: ResMut<AiMemories>,
     mut rng: ResMut<GameRng>,
+    mut bags: ResMut<Bags>,
+    mut loot: ResMut<Loot>,
+    items: Res<ItemData>,
     time: Res<Time>,
     actors: Query<(&Actor, &Transform)>,
 ) {
@@ -552,7 +628,7 @@ fn apply_commands(
                     }
                 }
                 events.0.push(GameEvent::ControllerChanged { entity, controller });
-                let line = format!("{} is now {}.", c.name, controller_text(controller));
+                let line = format!("{} is now {}.", c.name, controller.label());
                 say(&mut events, Audience::Dm, line);
             }
             continue;
@@ -598,10 +674,8 @@ fn apply_commands(
             }
             GameCommand::Attempt { obstacle, approach, .. } => {
                 paths.0.remove(&entity); // attempting something means standing still
-                let occupied: Vec<(i32, i32)> = actors
-                    .iter()
-                    .map(|(_, tf)| map.0.world_to_tile(tf.translation.x, tf.translation.y))
-                    .collect();
+                let occupied = occupied_tiles(&map.0, &actors);
+                let has_tool = |name: &str| bags.has_named(&items.0, entity, name);
                 attempt(
                     entity,
                     obstacle,
@@ -612,12 +686,32 @@ fn apply_commands(
                     &mut map.0,
                     &mut obstacles.0,
                     &knowledge,
+                    &has_tool,
                     &mut cooldowns.0,
                     &mut rng.0,
                     &mut events,
                 );
             }
-            GameCommand::SetCheckCooldown { .. } | GameCommand::SetController { .. } => {}
+            GameCommand::Interact { obstacle, .. } => {
+                paths.0.remove(&entity); // using something means standing still
+                let occupied = occupied_tiles(&map.0, &actors);
+                interact_with(
+                    entity,
+                    obstacle,
+                    from,
+                    &occupied,
+                    &creatures,
+                    &items.0,
+                    &mut bags,
+                    &mut loot,
+                    &mut map.0,
+                    &mut obstacles.0,
+                    &mut events,
+                );
+            }
+            GameCommand::UseItem { .. }
+            | GameCommand::SetCheckCooldown { .. }
+            | GameCommand::SetController { .. } => {}
         }
     }
 }
@@ -702,6 +796,72 @@ fn stealth(
     );
 }
 
+/// Use what's next to you without a skill check: open or close a door, or
+/// open a chest and take what's inside. No skill check, so no cooldown.
+#[allow(clippy::too_many_arguments)]
+fn interact_with(
+    entity: EntityId,
+    id: ObstacleId,
+    from: (f32, f32),
+    occupied: &[(i32, i32)],
+    creatures: &Creatures,
+    db: &ItemDb,
+    bags: &mut Bags,
+    loot: &mut Loot,
+    map: &mut TileMap,
+    obstacles: &mut ObstacleSet,
+    events: &mut EventQueue,
+) {
+    let audience = audience_for(creatures, entity);
+    let Some(o) = obstacles.get(id) else { return };
+    if !o.active || !matches!(o.kind, ObstacleKind::Door | ObstacleKind::Container) {
+        return;
+    }
+    let (name, kind, locked, tile) = (o.name.clone(), o.kind, o.locked, o.tile);
+    if dist_tiles(from, map.tile_center(tile.0, tile.1)) > ATTEMPT_RANGE_TILES {
+        say(events, audience, format!("You need to be right next to the {name}."));
+        return;
+    }
+    if locked {
+        say(events, audience, format!("The {name} is locked."));
+        return;
+    }
+
+    if kind == ObstacleKind::Container {
+        if !bags.has_bag(entity) {
+            say(events, audience, "You have nothing to carry it in.");
+            return;
+        }
+        match obstacles.open_container(id) {
+            Ok(()) => {
+                let contents = loot.0.remove(&id).unwrap_or_default();
+                let found = bags.take_loot(db, entity, contents);
+                say(events, audience, format!("You open the {name}. {}", found.summary));
+                if let Some(view) = found.view {
+                    events.0.push(GameEvent::InventoryChanged { audience, view });
+                }
+                if let Some(o) = obstacles.get(id) {
+                    events.0.push(revealed(Audience::Everyone, o));
+                }
+            }
+            Err(_) => say(events, audience, format!("The {name} is empty.")),
+        }
+        return;
+    }
+
+    match obstacles.toggle_door(id, occupied) {
+        Ok(open) => {
+            obstacles.apply_to_map(map);
+            let verb = if open { "open" } else { "close" };
+            say(events, audience, format!("You {verb} the {name}."));
+            if let Some(o) = obstacles.get(id) {
+                events.0.push(revealed(Audience::Everyone, o));
+            }
+        }
+        Err(why) => say(events, audience, why),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attempt(
     entity: EntityId,
@@ -713,6 +873,7 @@ fn attempt(
     map: &mut TileMap,
     obstacles: &mut ObstacleSet,
     knowledge: &PlayerKnowledge,
+    has_tool: &dyn Fn(&str) -> bool,
     cooldowns: &mut Cooldowns<PlayerId>,
     rng: &mut Rng,
     events: &mut EventQueue,
@@ -728,11 +889,22 @@ fn attempt(
     if !o.active || !o.known_to(k) {
         return;
     }
+    // An unlocked door or chest has nothing to attempt; [E] opens it.
+    if matches!(o.kind, ObstacleKind::Door | ObstacleKind::Container) && !o.locked {
+        return;
+    }
     if dist_tiles(from, map.tile_center(o.tile.0, o.tile.1)) > ATTEMPT_RANGE_TILES {
         say(events, audience, format!("You need to be right next to the {}.", o.name));
         return;
     }
     let Some(ap) = o.approaches.get(approach) else { return };
+    // A missing tool is caught before rolling, so it doesn't use up the cooldown.
+    if let Some(tool) = &ap.tool {
+        if !has_tool(tool) {
+            say(events, audience, format!("You need {tool} for that."));
+            return;
+        }
+    }
     if !check_ready(player, audience, cooldowns, events) {
         return;
     }
@@ -748,8 +920,8 @@ fn attempt(
         }
     };
 
-    let (name, kind, tile, springs, skill, dc, effect) =
-        (o.name.clone(), o.kind, o.tile, o.springs_on_fail, ap.skill, ap.dc, ap.effect);
+    let (name, kind, springs, skill, dc, effect) =
+        (o.name.clone(), o.kind, o.springs_on_fail, ap.skill, ap.dc, ap.effect);
 
     start_cooldown(player, audience, cooldowns, events);
     let result = skill_check(&creature.profile, skill, dc, RollMode::Normal, rng);
@@ -774,20 +946,15 @@ fn attempt(
     match effect {
         Effect::Clear => {
             obstacles.resolve(id);
-            if kind == ObstacleKind::Barrier {
-                map.extra_blocked.remove(&tile);
-            }
+            obstacles.apply_to_map(map);
             let verb = if kind == ObstacleKind::Trap { "disarm" } else { "clear" };
             say(events, audience, format!("{rolled}: you {verb} the {name}."));
             events.0.push(GameEvent::Resolved { obstacle: id });
         }
         Effect::Push | Effect::Pull => {
             if let Some(to) = plan.obstacle_to {
-                if kind == ObstacleKind::Barrier {
-                    map.extra_blocked.remove(&tile);
-                    map.extra_blocked.insert(to);
-                }
                 obstacles.move_to(id, to);
+                obstacles.apply_to_map(map);
                 if let Some(back) = plan.actor_to {
                     let pos = map.tile_center(back.0, back.1);
                     events.0.push(GameEvent::Moved { entity, pos });
@@ -806,6 +973,13 @@ fn attempt(
                 events.0.push(GameEvent::Moved { entity, pos });
             }
             say(events, audience, format!("{rolled}: you leap over the {name}."));
+        }
+        Effect::Unlock => {
+            obstacles.unlock(id);
+            say(events, audience, format!("{rolled}: you unlock the {name}."));
+            if let Some(o) = obstacles.get(id) {
+                events.0.push(revealed(Audience::Everyone, o));
+            }
         }
     }
 }

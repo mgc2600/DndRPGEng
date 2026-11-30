@@ -2510,11 +2510,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dnd_dialogue"
+version = "0.1.0"
+dependencies = [
+ "dnd_rules",
+ "ron 0.8.1",
+ "serde",
+]
+
+[[package]]
 name = "dnd_game"
 version = "0.1.0"
 dependencies = [
  "bevy",
  "dnd_ai",
+ "dnd_items",
  "dnd_net",
  "dnd_rules",
  "dnd_world",

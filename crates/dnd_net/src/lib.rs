@@ -77,6 +77,10 @@ pub enum GameCommand {
     /// Try one of a known obstacle's approaches (an index into the list the
     /// player was shown).
     Attempt { entity: EntityId, obstacle: ObstacleId, approach: usize },
+    /// Use something next to you without a skill check: open or close a door.
+    Interact { entity: EntityId, obstacle: ObstacleId },
+    /// Equip, unequip or use an item from the actor's pack, by item id.
+    UseItem { entity: EntityId, item: String },
     /// DM only: change how long players wait between skill checks.
     SetCheckCooldown { seconds: f32 },
     /// DM only: take over a creature, or hand it back to the AI.
@@ -91,7 +95,9 @@ impl GameCommand {
             | GameCommand::MoveTo { entity, .. }
             | GameCommand::Perceive { entity, .. }
             | GameCommand::Stealth { entity }
-            | GameCommand::Attempt { entity, .. } => Some(*entity),
+            | GameCommand::Attempt { entity, .. }
+            | GameCommand::Interact { entity, .. }
+            | GameCommand::UseItem { entity, .. } => Some(*entity),
             GameCommand::SetCheckCooldown { .. } | GameCommand::SetController { .. } => None,
         }
     }
@@ -120,6 +126,27 @@ impl Audience {
     }
 }
 
+/// One row of a player's pack, ready to show.
+#[derive(Clone, Debug)]
+pub struct InventoryLine {
+    pub id: String,
+    pub name: String,
+    pub qty: u32,
+    pub equipped: bool,
+    /// What a number key would do with it: "Equip", "Unequip", "Use", or None.
+    pub action: Option<String>,
+}
+
+/// A player's whole pack as the server wants them to see it.
+#[derive(Clone, Debug, Default)]
+pub struct InventoryView {
+    pub lines: Vec<InventoryLine>,
+    pub coins: String,
+    pub weight_lb: f32,
+    pub capacity_lb: f32,
+    pub armor_class: i32,
+}
+
 /// A fact. Only the server produces these.
 #[derive(Clone, Debug)]
 pub enum GameEvent {
@@ -132,8 +159,9 @@ pub enum GameEvent {
     Log { audience: Audience, text: String },
     /// Passive Perception noticed that *something* is on a tile (not what).
     Sensed { audience: Audience, obstacle: ObstacleId, tile: (i32, i32) },
-    /// The audience now knows what this obstacle is (or where it moved to).
-    /// `approaches` holds display labels only; DCs stay secret.
+    /// The audience now knows what this obstacle is, or its state changed
+    /// (it moved, a door opened or was unlocked). `approaches` holds display
+    /// labels only; DCs stay secret. `open` and `locked` matter for doors.
     Revealed {
         audience: Audience,
         obstacle: ObstacleId,
@@ -141,9 +169,13 @@ pub enum GameEvent {
         tile: (i32, i32),
         name: String,
         approaches: Vec<String>,
+        open: bool,
+        locked: bool,
     },
     /// Disarmed, cleared or sprung. Everyone sees it go.
     Resolved { obstacle: ObstacleId },
+    /// A player's pack changed (or was first handed out).
+    InventoryChanged { audience: Audience, view: InventoryView },
     /// A skill check was just rolled: this long until the next one.
     CheckCooldownStarted { audience: Audience, seconds: f32 },
     /// The session's skill check cooldown length (set by the DM).
@@ -177,6 +209,8 @@ mod tests {
             GameCommand::Perceive { entity, at: None },
             GameCommand::Stealth { entity },
             GameCommand::Attempt { entity, obstacle: ObstacleId(1), approach: 0 },
+            GameCommand::Interact { entity, obstacle: ObstacleId(4) },
+            GameCommand::UseItem { entity, item: "dagger".to_string() },
         ]
     }
 
